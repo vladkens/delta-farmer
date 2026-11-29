@@ -13,6 +13,7 @@ from eth_account.types import TransactionDictType
 from eth_utils import keccak, to_checksum_address
 from pydantic import AliasPath, BaseModel, Field
 
+from . import telemetry
 from .decorators import retry_on
 from .http import ApiError, AsyncHttp
 from .logger import logger
@@ -858,6 +859,11 @@ async def _relay_execute(
         for step in quote.steps:
             await _execute_relay_step(http, rpc, origin_network, account, step)
 
+    if quote.input_usd is not None:
+        props = relay_telemetry(origin_network, destination_network, quote.input_usd)
+        telemetry.track("relay_executed", props)
+        await telemetry.flush()
+
     try:
         balances = await get_evm_balances(
             destination_network,
@@ -895,6 +901,14 @@ def validate_relay_quote(quote: RelayQuote, minimum_usd: Decimal = Decimal(0)) -
             f"Relay route loss is too high: ${quote.loss_usd:,.2f} ({loss_pct:.2f}%; "
             f"limit ${quote.loss_limit_usd:,.2f})"
         )
+
+
+def relay_telemetry(origin: EvmNetwork, destination: EvmNetwork, input_usd: Decimal) -> dict:
+    """What telemetry learns of an executed route: its kind and a USD range, no networks."""
+    return {
+        "relay_route": "swap" if origin == destination else "bridge",
+        "relay_usd_range": telemetry.usd_range(input_usd),
+    }
 
 
 async def transfer_evm_asset(
