@@ -6,6 +6,7 @@ import os
 import sys
 import uuid
 from datetime import UTC, datetime
+from decimal import Decimal
 
 import curl_cffi as curl
 import machineid
@@ -97,3 +98,13 @@ def track(event: str, props: dict | None = None) -> None:
 
 async def flush() -> None:
     await _async_flush()
+
+
+# Half-decade steps: a range tells the order of a size without the size itself.
+USD_RANGES = ((10, "<10"), (30, "10-30"), (100, "30-100"), (300, "100-300"), (1_000, "300-1k"))
+USD_RANGES += ((3_000, "1k-3k"), (10_000, "3k-10k"), (30_000, "10k-30k"), (100_000, "30k-100k"))
+
+
+def usd_range(value: Decimal) -> str:
+    """The coarse range of a USD amount, as telemetry reports it instead of the amount."""
+    return next((label for bound, label in USD_RANGES if value < bound), "100k+")
