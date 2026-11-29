@@ -526,7 +526,7 @@ Read [changelog.md](changelog.md), then rerun `info` and `positions` before rest
 
 ## Privacy
 
-Delta-farmer sends anonymous operational telemetry containing a hashed machine identifier, launcher and command names, platform and version information, and coarse feature flags. For a swap or bridge executed through Relay, it also sends the networks and the USD value as a range, such as $30–100. It does not include private keys, wallet addresses, balances, symbol names, or exact trade sizes. Set `DF_TELEMETRY=0` to disable it.
+Delta-farmer sends anonymous operational telemetry containing a hashed machine identifier, launcher and command names, platform and version information, and coarse feature flags. For a swap or bridge executed through Relay, it also sends which of the two it was and the USD value as a range, such as $33–47. It does not include private keys, wallet addresses, balances, symbol names, or exact trade sizes. Set `DF_TELEMETRY=0` to disable it.
 
 ## Environment variables
 

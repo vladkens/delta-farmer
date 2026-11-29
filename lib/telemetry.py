@@ -7,6 +7,7 @@ import sys
 import uuid
 from datetime import UTC, datetime
 from decimal import Decimal
+from itertools import pairwise
 
 import curl_cffi as curl
 import machineid
@@ -100,9 +101,17 @@ async def flush() -> None:
     await _async_flush()
 
 
-# Half-decade steps: a range tells the order of a size without the size itself.
-USD_RANGES = ((10, "<10"), (30, "10-30"), (100, "30-100"), (300, "100-300"), (1_000, "300-1k"))
-USD_RANGES += ((3_000, "1k-3k"), (10_000, "3k-10k"), (30_000, "10k-30k"), (100_000, "30k-100k"))
+# E6 preferred numbers (IEC 60063) from $10 to $100k: each bound is at most 1.5 times the one
+# below, so a range's geometric middle is within 1.22 times of any amount in it.
+E6 = (10, 15, 22, 33, 47, 68)
+USD_BOUNDS = (*(x * 10**k for k in range(4) for x in E6), 100_000)
+
+
+def _usd(value: int) -> str:
+    return f"{value / 1000:g}k" if value >= 1000 else str(value)
+
+
+USD_RANGES = ((10, "<10"), *((b, f"{_usd(a)}-{_usd(b)}") for a, b in pairwise(USD_BOUNDS)))
 
 
 def usd_range(value: Decimal) -> str:

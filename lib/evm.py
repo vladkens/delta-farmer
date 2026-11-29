@@ -870,11 +870,9 @@ def validate_relay_quote(quote: RelayQuote, minimum_usd: Decimal = Decimal(0)) -
 
 
 def relay_telemetry(origin: EvmNetwork, destination: EvmNetwork, input_usd: Decimal) -> dict:
-    """What telemetry learns of an executed route: networks and a USD range, no amount."""
+    """What telemetry learns of an executed route: its kind and a USD range, no networks."""
     return {
         "relay_route": "swap" if origin == destination else "bridge",
-        "relay_origin_chain": origin.code,
-        "relay_destination_chain": destination.code,
         "relay_usd_range": telemetry.usd_range(input_usd),
     }
 
