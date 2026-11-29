@@ -1,6 +1,6 @@
 # delta-farmer | https://github.com/vladkens/delta-farmer
 # Copyright (c) vladkens | MIT License | Read the fine print, then sign it
-"""Register Extended (extended.exchange) wallets for the XTEN airdrop and withdraw the XTEN.
+"""Register Extended (extended.exchange) wallets for the XTEN airdrop, then withdraw and swap XTEN.
 
 Quickstart:
 1. Install uv and run from the Delta Farmer repository root.
@@ -10,6 +10,8 @@ Quickstart:
     uv run scripts/extended-claim.py claim
 4. Once Extended has credited the XTEN, withdraw it to each wallet's own address:
     uv run scripts/extended-claim.py withdraw                  # Arbitrum; --chain ETH or ARC
+5. Once the withdrawal has arrived, swap each wallet's XTEN on that chain to USDC:
+    uv run scripts/extended-claim.py swap                      # Arbitrum; --chain ETH
 
 Selecting wallets:
     uv run scripts/extended-claim.py check main mx01           # account names
@@ -29,11 +31,13 @@ How it works:
 - Extended credits XTEN to the wallet's Main sub-account. `withdraw` sends all of it, as the
   web app does, to the same wallet address on the chosen chain; a wallet with a withdrawal
   still in progress is skipped, so a rerun never sends a second one.
+- `swap` sells a wallet's whole XTEN balance on the chain for USDC through Relay, the same
+  route as `move`. Each wallet shows its own quote and asks before it swaps.
 
 Risks:
 - Accepting the Terms is a legal agreement; read the full text first. Deadline: 31 Dec 2026.
 - The allocation form is a one-time submission and cannot be edited.
-- A sent withdrawal cannot be cancelled.
+- A sent withdrawal or swap cannot be cancelled; a swap pays gas in the chain's ETH.
 - Terms clause 2.3 forbids a VPN or proxy that circumvents their checks; every request
   goes through the account's configured proxy.
 - API changes may break the script; it refuses to sign a message it does not recognise.
@@ -50,6 +54,7 @@ import tomllib
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_DOWN, Decimal
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -60,7 +65,7 @@ from eth_utils import to_checksum_address
 from filelock import FileLock, Timeout
 from pydantic import ValidationError
 
-from lib import stark_crypto
+from lib import evm, stark_crypto
 from lib.errors import AppError
 from lib.http import ApiError, AsyncHttp, HttpMethod
 from lib.models import AccountConfig
@@ -96,6 +101,8 @@ PENDING = ["CREATED", "IN_PROGRESS"]  # the statuses the web app shows as in pro
 # The web app signs a withdrawal valid for 15 days plus a 14-day settlement buffer.
 SETTLEMENT_DAYS = 15
 SETTLEMENT_BUFFER_SEC = 14 * 24 * 3600
+SWAP_TARGET = "USDC"
+SWAP_MIN_USD = Decimal(1)  # below it the swap costs more gas than it returns
 
 # Statuses, in the order the web app moves a wallet through them.
 NO_ACCOUNT = "no account"
@@ -241,9 +248,15 @@ class Extended(AsyncHttp):
         return {"L1_SIGNATURE": signed.signature.hex(), "L1_MESSAGE_TIME": now}
 
     async def api(
-        self, method: HttpMethod, path: str, *, params: dict | None = None, json: dict | None = None
+        self,
+        method: HttpMethod,
+        path: str,
+        *,
+        params: dict | None = None,
+        json: dict | None = None,
+        signed: bool = True,
     ) -> Any:
-        headers = {} if self.logged_in else self._l1_headers(path)
+        headers = self._l1_headers(path) if signed and not self.logged_in else {}
         if self.account_id is not None:
             headers["X-X10-ACTIVE-ACCOUNT"] = str(self.account_id)
         # A POST is sent once: a lost response must not submit the form a second time.
@@ -665,6 +678,64 @@ async def withdraw(wallets: list[Wallet], chain: str) -> int:
     return 1 if failed or any(x.error for x in wallets) else 0
 
 
+def xten_token(cctp: dict, chain: str) -> evm.EvmToken:
+    """XTEN's ERC-20 on `chain`, as Extended lists it for deposits there."""
+    asset = next((x for x in cctp.get("assets", []) if x.get("symbol") == XTEN), {})
+    routes = asset.get("depositRoutes") or []
+    route = next((x for x in routes if x.get("chain") == chain), None)
+    if route is None:
+        raise ValueError(f"Extended lists no XTEN token on {chain}")
+    return evm.EvmToken("XTEN", evm.to_addr(route["tokenAddress"]), int(asset["decimals"]))
+
+
+async def swap_wallet(
+    wallet: Wallet, network: evm.EvmNetwork, token: evm.EvmToken, target: evm.EvmToken
+) -> None:
+    async with evm.create_rpc(network, wallet.proxy) as rpc:
+        await evm.check_chain(rpc, network.chain_id)
+        balance = await evm.get_token_bal(rpc, token.address, wallet.address)
+    if balance <= 0:
+        print(f"  · {wallet.name}: no XTEN on {network.short_name}")
+        return
+
+    amount = Decimal(balance).scaleb(-token.decimals)
+    print(f"\n{wallet.name} {short(wallet.address)}: {xten_text(amount)}")
+    review = partial(evm.review_relay_swap, network, token, target)
+    quote = await evm.relay_swap(
+        wallet.account,
+        network,
+        token,
+        target,
+        "max",
+        wallet.proxy,
+        SWAP_MIN_USD,
+        review_quote=review,
+    )
+    if quote is None:
+        print(f"  · {wallet.name}: swap skipped")
+
+
+async def swap(wallets: list[Wallet], chain: str) -> int:
+    network = evm.EVM_NETWORKS.get(chain.lower())
+    if network is None or SWAP_TARGET not in network.stables:
+        raise ValueError(f"No swap to {SWAP_TARGET} on {chain}")
+
+    first = wallets[0]
+    async with Extended(first.account, first.proxy) as api:
+        cctp = await api.api("GET", "/api/v1/info/cctp", signed=False)
+    token = xten_token(cctp, chain)
+    target = network.stables[SWAP_TARGET]
+
+    failed = 0
+    for w in wallets:
+        try:
+            await swap_wallet(w, network, token, target)
+        except (ApiError, ValueError, TimeoutError, errors.RequestsError) as e:
+            failed += 1
+            print(f"  · {w.name}: {e}")
+    return 1 if failed else 0
+
+
 def load_rows(paths: list[Path]) -> list[dict]:
     rows = []
     for path in paths:
@@ -745,6 +816,12 @@ async def run(args: argparse.Namespace) -> int:
         print("No EVM wallets found.")
         return 1
 
+    CACHE.mkdir(parents=True, exist_ok=True)
+    if args.command == "swap":
+        print(f"Swapping XTEN to {SWAP_TARGET} on {args.chain}; every swap asks first.")
+        with FileLock(CACHE / "claim.lock", timeout=0):
+            return await swap(wallets, args.chain)
+
     print(f"Checking {len(wallets)} EVM wallet(s) on Extended…", file=sys.stderr)
     await read_states(wallets)
     print_table(wallets)
@@ -754,7 +831,6 @@ async def run(args: argparse.Namespace) -> int:
             print(f"{todo} wallet(s) can be registered: run the 'claim' command.")
         return 1 if any(x.error for x in wallets) else 0
 
-    CACHE.mkdir(parents=True, exist_ok=True)
     with FileLock(CACHE / "claim.lock", timeout=0):
         if args.command == "withdraw":
             return await withdraw(wallets, args.chain)
@@ -783,13 +859,20 @@ def main() -> None:
         help="Withdraw all XTEN to each wallet's own address",
         description="Withdraw the Main account's XTEN after one confirmation.",
     )
-    withdraw_parser.add_argument(
-        "--chain",
-        type=str.upper,
-        default=WITHDRAW_CHAIN,
-        help=f"Destination chain as Extended names it (default: {WITHDRAW_CHAIN})",
+    swap_parser = commands.add_parser(
+        "swap",
+        help=f"Swap each wallet's XTEN on a chain to {SWAP_TARGET}",
+        description=f"Swap the XTEN each wallet holds on the chain to {SWAP_TARGET} via Relay, "
+        "asking for every wallet.",
     )
-    for command_parser in (check_parser, claim_parser, withdraw_parser):
+    for command_parser in (withdraw_parser, swap_parser):
+        command_parser.add_argument(
+            "--chain",
+            type=str.upper,
+            default=WITHDRAW_CHAIN,
+            help=f"Chain as Extended names it (default: {WITHDRAW_CHAIN})",
+        )
+    for command_parser in (check_parser, claim_parser, withdraw_parser, swap_parser):
         command_parser.add_argument(
             "-c",
             "--config",
@@ -810,7 +893,7 @@ def main() -> None:
     try:
         code = asyncio.run(run(args))
     except Timeout:
-        parser.exit(1, "Another claim or withdraw process is already running.\n")
+        parser.exit(1, "Another claim, withdraw or swap process is already running.\n")
     except (AppError, ApiError, ValueError, OSError, errors.RequestsError) as e:
         parser.exit(1, f"{e}\n")
     except KeyboardInterrupt:

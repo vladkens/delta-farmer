@@ -16,6 +16,7 @@ from pydantic import AliasPath, BaseModel, Field
 from .decorators import retry_on
 from .http import ApiError, AsyncHttp
 from .logger import logger
+from .utils import confirm
 
 # Adapted from https://github.com/vladkens/web3-cybil-tools
 
@@ -545,7 +546,10 @@ class RelayQuote(BaseModel):
         Decimal(0), validation_alias=AliasPath("details", "currencyGasTopup", "amountUsd")
     )
     quoted_gas: str | int | None = Field(None, validation_alias=AliasPath(*_RELAY_GAS))
-    time_estimate: int = Field(0, validation_alias=AliasPath("details", "timeEstimate"), ge=0)
+    # Seconds; a same-network swap gets a fractional estimate such as 0.36.
+    time_estimate: Decimal = Field(
+        Decimal(0), validation_alias=AliasPath("details", "timeEstimate"), ge=0
+    )
     steps: list[RelayStep]
     gas_buffer_pct: int = Field(RELAY_GAS_BUFFER_PCT, exclude=True, ge=0)
 
@@ -731,6 +735,36 @@ async def relay_swap(
         topup_gas,
         review_quote=review_quote,
     )
+
+
+def review_relay_swap(
+    network: EvmNetwork, origin: EvmToken, target: EvmToken, quote: RelayQuote
+) -> bool:
+    """Print a same-network swap quote and ask whether to execute it."""
+    sold = Decimal(quote.input_amount).scaleb(-origin.decimals)
+    received = Decimal(quote.output_amount).scaleb(-target.decimals)
+    minimum = Decimal(quote.minimum_output_amount).scaleb(-target.decimals)
+    assert quote.input_usd is not None
+    assert quote.output_usd is not None
+    loss_pct = quote.loss_usd / quote.input_usd * 100
+    gas = Decimal(quote.required_gas).scaleb(-network.native_token.decimals)
+    print(
+        f"Swap on {network.short_name}: {sold.normalize():,f} {origin.symbol} "
+        f"(${quote.input_usd:,.2f})"
+    )
+    print(f"Receive: {received.normalize():,f} {target.symbol} (${quote.output_usd:,.2f})")
+    print(
+        f"Minimum received: {minimum.normalize():,f} {target.symbol} "
+        f"(${quote.minimum_output_usd:,.2f})"
+    )
+    print(
+        f"Estimated loss at minimum output: ${quote.loss_usd:,.2f} ({loss_pct:.2f}%); "
+        f"automatic limit: ${quote.loss_limit_usd:,.2f}"
+    )
+    print(f"Gas budget (estimate, paid separately): {gas:.8f} {network.native_token.symbol}")
+    if quote.loss_usd > quote.loss_limit_usd:
+        return confirm("Loss exceeds the automatic limit. Execute this swap anyway?")
+    return confirm("Execute this swap?")
 
 
 async def _relay_execute(

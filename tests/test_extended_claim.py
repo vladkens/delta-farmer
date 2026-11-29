@@ -459,3 +459,57 @@ async def test_withdraw_sends_nothing_without_confirmation(monkeypatch):
     busy = funded(xten=Decimal(1), withdrawals=1)
     assert await claim.withdraw([funded(xten=Decimal(1)), busy], "ARB") == 1
     assert ("POST", "/api/v1/user/withdrawal") not in api.calls
+
+
+CCTP = {
+    "assets": [
+        {
+            "symbol": "XTENSPOT",
+            "decimals": 6,
+            "depositRoutes": [
+                {"chain": "ETH", "tokenAddress": "0x" + "ab" * 20},
+                {"chain": "ARB", "tokenAddress": "0x" + "cd" * 20},
+            ],
+            "withdrawalRoutes": {"chains": ["ARC", "ETH", "ARB"]},
+        }
+    ]
+}
+
+
+def test_xten_token_is_the_one_extended_lists_on_the_chain():
+    token = claim.xten_token(CCTP, "ARB")
+    assert token.address.lower() == "0x" + "cd" * 20 and token.decimals == 6
+    with pytest.raises(ValueError, match="no XTEN token on ARC"):
+        claim.xten_token(CCTP, "ARC")
+
+
+async def test_swap_refuses_a_chain_without_usdc_before_any_request(monkeypatch):
+    monkeypatch.setattr(claim, "Extended", lambda *_args: pytest.fail("no request expected"))
+    with pytest.raises(ValueError, match="No swap to USDC on ARC"):
+        await claim.swap([funded()], "ARC")
+
+
+async def test_swap_wallet_without_xten_asks_nothing(monkeypatch):
+    class Rpc:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            pass
+
+    async def chain_ok(*_args):
+        pass
+
+    async def no_balance(*_args):
+        return 0
+
+    async def no_swap(*_args, **_kwargs):
+        pytest.fail("no swap expected")
+
+    monkeypatch.setattr(claim.evm, "create_rpc", lambda *_args: Rpc())
+    monkeypatch.setattr(claim.evm, "check_chain", chain_ok)
+    monkeypatch.setattr(claim.evm, "get_token_bal", no_balance)
+    monkeypatch.setattr(claim.evm, "relay_swap", no_swap)
+    network = claim.evm.ARBITRUM
+    token = claim.xten_token(CCTP, "ARB")
+    await claim.swap_wallet(funded(), network, token, network.stables["USDC"])
