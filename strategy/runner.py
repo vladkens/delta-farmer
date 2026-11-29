@@ -16,9 +16,9 @@ from lib import telemetry, utils
 from lib.errors import AppError
 from lib.logger import logger
 
-from .cycle import DeltaStrategy
+from .cycle import CycleBudget, DeltaStrategy
 from .models import AppConfig, Position, TradeConfig, TradingClient
-from .symbols import ensure_exchange_symbols
+from .symbols import ensure_exchange_symbols, unique_exchange_clients
 
 
 def _env_enabled(name: str) -> bool:
@@ -44,18 +44,28 @@ async def print_positions(accs: Sequence[TradingClient]) -> None:
         logger.info("No active positions")
         return
 
-    symbols = {pos.symbol for _, pos in entries}
     acc_map = {a.name: a for a in accs}
+    acc_sym_pairs = list(dict.fromkeys((acc_name, pos.symbol) for acc_name, pos in entries))
+
+    # A mark is market data, identical for every account on one venue, so a pool that mixes
+    # venues needs one quote per (exchange, symbol) - not per account, which would multiply the
+    # same request by the number of accounts holding it. It also keeps both legs of a hedged pair
+    # on one quote, so they go stale together and the pair never reads as net long or short.
+    price_accs: dict[tuple[str, str], TradingClient] = {}
+    for acc_name, symbol in acc_sym_pairs:
+        price_accs.setdefault((acc_map[acc_name].exchange, symbol), acc_map[acc_name])
 
     prices_raw = await asyncio.gather(
-        *[accs[0].get_price(s) for s in symbols], return_exceptions=True
+        *[acc.get_price(symbol) for (_, symbol), acc in price_accs.items()], return_exceptions=True
     )
-    prices: dict[str, Decimal] = {}
-    for s, p in zip(symbols, prices_raw):
-        if not isinstance(p, BaseException):
-            prices[s] = p
+    prices: dict[tuple[str, str], Decimal] = {}
+    for (exchange, symbol), p in zip(price_accs, prices_raw):
+        if isinstance(p, BaseException):
+            logger.warning(f"{exchange}: no mark price for {symbol}: {p}")
+            continue  # the rows on that market show their entry price, flagged as n/a
 
-    acc_sym_pairs = list({(acc_name, pos.symbol) for acc_name, pos in entries})
+        prices[(exchange, symbol)] = p
+
     lev_raw = await asyncio.gather(
         *[acc_map[a].get_leverage(s) for a, s in acc_sym_pairs], return_exceptions=True
     )
@@ -72,7 +82,9 @@ async def print_positions(accs: Sequence[TradingClient]) -> None:
     total_value = Decimal(0)
     total_entry_cost = Decimal(0)
     for acc_name, pos in entries:
-        mark = prices.get(pos.symbol, pos.entry_price)
+        quote = prices.get((acc_map[acc_name].exchange, pos.symbol))
+        stale = quote is None  # no quote: value the row at its entry and say so in the table
+        mark = pos.entry_price if quote is None else quote
         sign = Decimal(1) if pos.side == "bid" else Decimal(-1)
         signed_qty = pos.size * sign
         entry_cost = pos.size * pos.entry_price
@@ -88,7 +100,8 @@ async def print_positions(accs: Sequence[TradingClient]) -> None:
         total_pnl += pnl
         total_value += value
         total_entry_cost += entry_cost
-        rows.append((acc_name, pos.symbol, signed_qty, pos.entry_price, mark, value, pnl, roi))
+        row = (acc_name, pos.symbol, signed_qty, pos.entry_price, mark, value, pnl, roi, stale)
+        rows.append(row)
 
     tc = "green" if total_pnl >= 0 else "red"
     total_roi = total_pnl / total_entry_cost if total_entry_cost else Decimal(0)
@@ -108,7 +121,7 @@ async def print_positions(accs: Sequence[TradingClient]) -> None:
     tbl.add_column("MM%", justify="right")
 
     seen_accs: set[str] = set()
-    for acc_name, symbol, signed_qty, entry, mark, value, pnl, roi in rows:
+    for acc_name, symbol, signed_qty, entry, mark, value, pnl, roi, stale in rows:
         first = acc_name not in seen_accs
         seen_accs.add(acc_name)
 
@@ -130,10 +143,12 @@ async def print_positions(accs: Sequence[TradingClient]) -> None:
             symbol,
             f"[{qc}]{signed_qty:+.4f}[/{qc}]",
             f"{entry:,.2f}",
-            f"{mark:,.2f}",
+            # Without a quote the row is valued at entry, so its mark, P/L and ROI are unknown
+            # rather than zero: showing them as numbers would read as a flat live position.
+            "n/a" if stale else f"{mark:,.2f}",
             f"{value:,.2f}",
-            f"[{c}]{pnl:+,.2f}[/{c}]",
-            f"[{c}]{roi:+.2%}[/{c}]",
+            "n/a" if stale else f"[{c}]{pnl:+,.2f}[/{c}]",
+            "n/a" if stale else f"[{c}]{roi:+.2%}[/{c}]",
             f"{balances.get(acc_name, Decimal(0)):,.2f}" if first else "-",
             (f"[{mmc}]{mm_usage:.1%}[/{mmc}]" if mm_usage is not None else "n/a") if first else "-",
         )
@@ -160,18 +175,51 @@ async def _check_accounts(accs: Sequence[TradingClient]) -> None:
 
 
 async def _check_symbols(cfg: TradeConfig, accs: Sequence[TradingClient]) -> None:
-    available = await accs[0].get_symbols()
-    canonical = {symbol.casefold(): symbol for symbol in available}
+    # Canonical names come from every venue in the pool, not only the first account's: a market
+    # paused on one venue is still listed by the other. The same one-account-per-exchange set is
+    # used here and by the ensure_exchange_symbols check below.
+    venues = unique_exchange_clients(accs)
+    results = await asyncio.gather(*[acc.get_symbols() for acc in venues], return_exceptions=True)
+    for result in results:
+        if isinstance(result, BaseException) and not isinstance(result, Exception):
+            raise result
+
+    broken = [f"{a.exchange}: {r}" for a, r in zip(venues, results) if isinstance(r, Exception)]
+    if broken:
+        raise AppError(f"Cannot list markets: {'; '.join(broken)}")
+
+    # One configured spelling has to work on every venue. A name every venue lists verbatim is
+    # kept, so a venue listing two markets that differ only by case trades the one configured.
+    # Any other name is resolved through the map: a verbatim match on one venue must not keep a
+    # casing the next venue rejects (some clients match case-sensitively, others such as N1 and
+    # Rise accept any). First listing wins a casefold collision, deliberately: Lighter sorts
+    # get_symbols by 24h volume, so that is the busier market of the two.
+    listings = [r for r in results if not isinstance(r, BaseException)]
+    canonical: dict[str, str] = {}
+    for listing in listings:
+        for symbol in listing:
+            canonical.setdefault(symbol.casefold(), symbol)
+
     symbols = [
-        symbol if symbol in available else canonical.get(symbol.casefold(), symbol)
+        symbol if all(symbol in x for x in listings) else canonical.get(symbol.casefold(), symbol)
         for symbol in cfg.symbols
     ]
+    unlisted: set[tuple[str, str]] = set()
 
     async def symbol_exists(acc: TradingClient, symbol: str) -> bool:
-        await acc.get_lot_size(symbol)
+        # The market list needs no quote, so markets closed for their trading hours pass too.
+        if symbol in await acc.get_symbols():
+            return True
+
+        await acc.get_lot_size(symbol)  # symbols a client resolves without listing them
+        unlisted.add((acc.exchange, symbol))
         return True
 
     await ensure_exchange_symbols(accs, symbols, symbol_exists)
+    if unlisted:  # e.g. paused on that venue: cycles skip it, so the pool can sit idle on it
+        pairs = ", ".join(f"{exchange} {symbol}" for exchange, symbol in sorted(unlisted))
+        logger.warning(f"Not listed as active, may be untradeable: {pairs}")
+
     cfg.symbols = symbols
 
 
@@ -181,8 +229,9 @@ async def _run_group(
     accs: Sequence[TradingClient],
     stop_event: asyncio.Event,
     stagger: float = 0,
+    budget: CycleBudget | None = None,
 ) -> None:
-    strategy = DeltaStrategy(cfg, accs, stop_event=stop_event)
+    strategy = DeltaStrategy(cfg, accs, stop_event=stop_event, budget=budget)
     with logger.contextualize(group=name):
         await asyncio.sleep(stagger) if stagger else None
         logger.info(f"Starting group with accounts: {', '.join(a.name for a in accs)}")
@@ -205,6 +254,33 @@ def _check_cfg(cfg: TradeConfig, accs: Sequence[TradingClient]):
             f"symbols_per_trade={cfg.symbols_per_trade} requires exactly "
             f"{cfg.symbols_per_trade} symbols, got {len(cfg.symbols)}"
         )
+
+    if cfg.long_exchange is not None:
+        venues = list(dict.fromkeys(a.exchange for a in accs))
+        if cfg.long_exchange not in venues:
+            raise AppError(
+                f"long_exchange={cfg.long_exchange} matches no account here: {', '.join(venues)}"
+            )
+        # calc_symbol_sizes gives half the symbols the opposite side, which would put both venues
+        # on both sides of the basket and lose the boost on the symbols that flipped.
+        if cfg.symbols_per_trade > 1:
+            raise AppError(
+                f"long_exchange requires symbols_per_trade=1, got {cfg.symbols_per_trade}"
+            )
+        # Accounts come in pairs, one leg on long_exchange and one elsewhere. Sizing is half per
+        # leg, so any other shape would plan a directional basket; it is refused here, before any
+        # account is touched.
+        for pair in batched(accs, 2):
+            if len(pair) != 2 or [a.exchange for a in pair].count(cfg.long_exchange) != 1:
+                legs = ", ".join(f"{a.name} ({a.exchange})" for a in pair)
+                raise AppError(
+                    f"long_exchange={cfg.long_exchange} needs one leg there and one elsewhere "
+                    f"per pair, got {legs}"
+                )
+        # Each pair is one group, in config order and never regrouped (the config refuses
+        # regroup_interval), so legs of different wallets never trade together.
+        cfg.group_size = 2 if n > 2 else None
+        return cfg, accs
 
     if cfg.group_size is None and n > 5:
         raise AppError("Single-group mode supports up to 5 enabled accounts")
@@ -258,11 +334,14 @@ def _track_trade_started(cfg: TradeConfig, accs: Sequence[TradingClient]) -> Non
     telemetry.track("trade_started", props)
 
 
-async def _run_groups(cfg: TradeConfig, accs: Sequence[TradingClient]) -> None:
+async def _run_groups(
+    cfg: TradeConfig, accs: Sequence[TradingClient], budget: CycleBudget | None = None
+) -> None:
+    budget = budget if budget is not None else CycleBudget()
     if not cfg.group_size:  # Single group mode, no regrouping
-        return await DeltaStrategy(cfg, accs).run()
+        return await DeltaStrategy(cfg, accs, budget=budget).run()
 
-    while True:
+    while not budget.is_spent():  # the groups share one budget, so a spent one ends the whole run
         tasks: list[asyncio.Task] = []
         stop_event = asyncio.Event()
         try:
@@ -275,14 +354,19 @@ async def _run_groups(cfg: TradeConfig, accs: Sequence[TradingClient]) -> None:
             for i, grp_accounts in enumerate(grps):
                 stagger = i * random.uniform(10, 30)
                 name = f"{i + 1:02d}"
-                coro = _run_group(cfg, name, grp_accounts, stop_event, stagger)
+                coro = _run_group(cfg, name, grp_accounts, stop_event, stagger, budget)
                 tasks.append(asyncio.create_task(coro, name=f"delta-{name}"))
 
             if cfg.regroup_interval is None:  # run until manually stopped
                 await asyncio.gather(*tasks, return_exceptions=True)
                 return
 
-            await asyncio.sleep(cfg.regroup_interval)
+            try:  # a spent budget ends the run, which can come before the next regroup
+                await utils.interruptible_sleep(cfg.regroup_interval, budget.spent_event)
+            except asyncio.CancelledError:
+                if not budget.is_spent():
+                    raise
+
             stop_event.set()
 
             limit_wait = cfg.limit_wait_budget if cfg.use_limit else 0
@@ -297,12 +381,14 @@ async def _run_groups(cfg: TradeConfig, accs: Sequence[TradingClient]) -> None:
             await asyncio.gather(*tasks, return_exceptions=True)
 
 
-async def run_groups(cfg: TradeConfig, accs: Sequence[TradingClient]) -> None:
+async def run_groups(
+    cfg: TradeConfig, accs: Sequence[TradingClient], *, cycles: int | None = None
+) -> None:
     """Run one strategy, preserving the legacy runner API."""
     await _prepare_groups(cfg, accs)
     tg.start()
     _track_trade_started(cfg, accs)
-    await _run_groups(cfg, accs)
+    await _run_groups(cfg, accs, CycleBudget(cycles))
 
 
 def select_strategy[T: TradingClient](
@@ -329,8 +415,12 @@ def select_strategy[T: TradingClient](
 
 
 async def run_strategy(
-    cfg: AppConfig, accs: Sequence[TradingClient], pool_name: str | None
+    cfg: AppConfig,
+    accs: Sequence[TradingClient],
+    pool_name: str | None,
+    *,
+    cycles: int | None = None,
 ) -> None:
     """Resolve and run one legacy strategy or named pool."""
     strategy, strategy_accs = select_strategy(cfg, accs, pool_name)
-    await run_groups(strategy, strategy_accs)
+    await run_groups(strategy, strategy_accs, cycles=cycles)

@@ -8,7 +8,7 @@
 
 <div align="center">
 
-[![Follow @uid127 on X](https://badges.ws/badge/-/Follow%20%40uid127/000?icon=x&label)](https://x.com/uid127) [![Project updates on Telegram](https://badges.ws/badge/-/Project%20Updates/2CA5E0?icon=telegram&label)](https://t.me/eazyrekt) [![Community chat on Telegram](https://badges.ws/badge/-/Community%20Chat/2CA5E0?icon=telegram&label)](https://t.me/+JPqp0bteCWwzMDJk) [![Support or subscribe](https://badges.ws/badge/-/Support%20%26%20Subscribe/FF6B35?icon=telegram&label)](https://t.me/deltafarm_bot)
+[![Follow @uid127 on X](https://badges.ws/badge/-/Follow%20%40uid127/000?icon=x&label)](https://x.com/uid127) [![Project updates on Telegram](https://badges.ws/badge/-/Project%20Updates/2CA5E0?icon=telegram&label)](https://t.me/eazyrekt) [![Community chat on Telegram](https://badges.ws/badge/-/Community%20Chat/2CA5E0?icon=telegram&label)](https://t.me/+JPqp0bteCWwzMDJk)
 
 </div>
 
@@ -54,7 +54,9 @@ Each exchange has a launcher under `apps/`. Use the launcher name as `<app>` in 
 | `pacifica` | [Pacifica](https://app.pacifica.fi?referral=uid127)               | Solana | —                  | —                             |
 | `rise`     | [RISE](https://www.rise.trade/)                                   | EVM    | —                  | —                             |
 
-Delta-farmer previously supported Ethereal and HyENA, but both projects have since closed.
+Delta-farmer previously supported Ethereal and HyENA. Both projects have closed and their launchers were removed; `scripts/weekly.py` still includes their cached history.
+
+The `lighter` launcher serves both Lighter deployments. Every account trades on Robinhood Chain, and the same wallet on [Lighter Core](https://app.lighter.xyz/) is the account's Core twin. Deposits, withdrawals, referral codes, and points reporting exist on Robinhood Chain only. A pool can hedge each account's Robinhood Chain position with its Core twin to earn the points program's hedge boost, described in "Lighter RH and Core hedge" below.
 
 ## Installation
 
@@ -147,7 +149,7 @@ uv run apps/omni.py close
 
 | Command                                      | Available on                         | Purpose                                                                          |
 | -------------------------------------------- | ------------------------------------ | -------------------------------------------------------------------------------- |
-| `trade [POOL]`                               | All active launchers                 | Start automated trading, optionally using a named pool.                          |
+| `trade [POOL] [--cycles N]`                  | All active launchers                 | Start automated trading, optionally using a named pool. `--cycles N` stops the run after N cycles that traded: exactly N with one group, plus at most one in-flight cycle per extra group. |
 | `close`                                      | All active launchers                 | Cancel open orders and close all positions on enabled accounts.                  |
 | `positions`                                  | All active launchers                 | Show current positions and risk metrics.                                         |
 | `info`                                       | All active launchers                 | Show balances and exchange-specific account metrics.                             |
@@ -164,7 +166,6 @@ uv run apps/omni.py close
 | `config new`                                 | All active launchers                 | Create a config from `config.example.toml`.                                      |
 | `config encrypt`                             | All active launchers                 | Encrypt private keys and other supported secrets in place.                       |
 | `config decrypt`                             | All active launchers                 | Restore plaintext secrets for inspection or migration.                           |
-| `license`                                    | All active launchers                 | Show Supporter status and offer activation when no key is configured.            |
 
 Lighter currently uses its account summary for `stats`; the other active launchers provide period reports. Run `uv run apps/<app>.py --help` or append `--help` to a public subcommand for its exact options. Use `-c` before or after a subcommand to select another config file.
 
@@ -282,6 +283,8 @@ entry_gate_wait = "5m"
 entry_gate_poll = "3s"
 ```
 
+The cost is measured with every leg on its own exchange's order book: accounts on one exchange share one book, and a pool that mixes exchanges includes the basis between their books. A basis in the basket's favour counts as a gain and passes. When the cost stays above `max_entry_spread_pct` (0.25% by default) for `entry_gate_wait`, the cycle is skipped and logs one line, `BTC gate skip spread=0.41% timeout=300s`.
+
 ### Entering and exiting in parts
 
 Large positions can be opened and closed in several equal parts instead of one order, which reduces the price impact of each order:
@@ -321,6 +324,39 @@ report_interval = "1h"
 ```
 
 Run `config encrypt` again after adding the token.
+
+## Lighter RH and Core hedge
+
+The Lighter points program pays a 2.5x boost on weekly points when a position on Robinhood Chain is hedged by the opposite position on Lighter Core. Both legs sit in one wallet, so the hedge needs no second account: each account also trades on Core through its Core twin, which uses the same key and proxy and is named `main@core` for an account `main` in logs, positions, and smoke runs. In a pool, `long_exchange` names the exchange that must hold the long leg: `lighter` for Robinhood Chain or `lighter_core` for Core. Every account in such a pool trades as its own pair, its Robinhood Chain leg against its Core twin, one symbol per cycle. Several accounts run as several pairs, one group each, and a pair never mixes two wallets, so the pool refuses `regroup_interval` and any `group_size` other than 2.
+
+The required direction is published per week and per market category in the [points documentation](https://docs.lighter.xyz/programs/lighter-on-robinhood-chain-points.md). It can change every week, so re-check `long_exchange` against that table every week; the wrong direction earns no boost. Two categories can require opposite directions in the same week, so keep one pool per category.
+
+```toml
+[[accounts]]
+name = "main"
+privkey = "your-private-key"
+proxy = "http://user:pass@host:port"
+
+[pools.hedge-crypto]
+accounts = ["main"]
+symbols = ["BTC"]
+long_exchange = "lighter"  # deployment holding the long leg; re-check the table every week
+leverage = 10
+use_limit = false
+first_as_prime = true
+trade_size_usd = { min = 1000, max = 1200 }
+trade_duration = { min = "2h", max = "4h" }
+trade_cooldown = { min = "5m", max = "10m" }
+```
+
+Before the first run:
+
+- Fund the account on the Core web app by hand, then run `login`, which also logs in the Core twin of every account in a pool with `long_exchange`; `close` and `positions` cover both legs of those accounts, and the Core twin of any other enabled account once it is logged in. `deposit`, `withdraw`, and `useref` act on Robinhood Chain only. A wallet without a Core account stops `trade` with `Not registered`.
+- Configure only symbols that both deployments list; their market lists overlap partly. A market's spelling, lot size, and minimum order size can differ between the two, and a symbol missing on either one fails startup validation.
+- Keep `use_limit = false` and leave `hedge_delay` unset at first. A limit order on one deployment leaves the other deployment's leg directional for up to `limit_wait * (1 + limit_wait_retries)`, and the basis between the two order books adds to that exposure.
+- Smoke-test the Core leg as `uv run scripts/smoke.py lighter DOGE 15 -a main@core`; `-a main` tests the Robinhood Chain leg, and `-p hedge-crypto` names the pool as well. The script places real orders, so on a pools config it never guesses: with neither flag it exits with `name a pool with -p or an account with -a`.
+
+`info` and `stats` print one table per deployment, Lighter RH and then Lighter Core, each with its own totals. The Core table has no points or referral codes, and `info` lists the accounts without a Core account, and those not logged in there, in one line each under it. Core volume, burn, and `stats` count from the campaign start, 2026-09-01 UTC, the same cutoff as Robinhood Chain, so a wallet's earlier manual trading on Core stays out of them. Caches never mix, and `scripts/weekly.py` reports Core in a row of its own. Core runs no campaign calendar, so its statistics are bucketed by ISO weeks with their year, such as `2026-W46`; filter a Core week as `2026-W46`.
 
 ## Funding and wallet tools
 
@@ -488,30 +524,22 @@ uv sync --locked
 
 Read [changelog.md](changelog.md), then rerun `info` and `positions` before restarting unattended instances.
 
-## Privacy and Supporter subscription
+## Privacy
 
-Delta-farmer sends anonymous operational telemetry containing a hashed machine identifier, launcher and command names, platform and version information, and coarse feature flags. It does not include private keys, wallet addresses, balances, symbol names, or trade sizes. Set `DF_TELEMETRY=0` to disable it.
-
-You can [buy a Supporter subscription or make a donation through @deltafarm_bot](https://t.me/deltafarm_bot). The subscription helps fund maintenance, while every MIT-licensed feature remains usable without payment. The app keeps hashed wallet identities locally for a rolling 30-day account count and shows a short reminder when no suitable Supporter key is active.
-
-```bash
-uv run apps/omni.py license
-```
-
-The command shows the current status and offers key activation when none is configured. Supporter checks fail open: a service outage never blocks trading, position closure, deposits, withdrawals, or other existing commands. An active subscription that covers the local account count can set `DF_NO_BANNER=1` to hide the startup banner.
+Delta-farmer sends anonymous operational telemetry containing a hashed machine identifier, launcher and command names, platform and version information, and coarse feature flags. For a swap or bridge executed through Relay, it also sends which of the two it was and the USD value as a range, such as $33–47. It does not include private keys, wallet addresses, balances, symbol names, or exact trade sizes. Set `DF_TELEMETRY=0` to disable it.
 
 ## Environment variables
 
-| Variable                  | Purpose                                                                               |
-| ------------------------- | ------------------------------------------------------------------------------------- |
-| `DF_CONFIG_PASSWORD`      | Supply the config encryption password for unattended runs.                            |
-| `DF_LOG_FILE=1`           | Write trading logs to a timestamped file under `logs/`.                               |
-| `DF_NO_UPDATE_NOTIFIER=1` | Disable release update checks.                                                        |
-| `DF_TELEMETRY=0`          | Disable anonymous operational telemetry.                                              |
-| `DF_ACCOUNTS_CONCURRENCY` | Limit concurrent account requests; defaults to `3`.                                   |
-| `DF_NO_BANNER=1`          | Hide the banner when an active Supporter subscription covers the local account count. |
-| `CAPTCHA_KEY`             | Use a personal Astrum solver key for Omni.                                            |
-| `LOGURU_LEVEL`            | Set the log level, for example `INFO` or `DEBUG`.                                     |
+| Variable                  | Purpose                                                    |
+| ------------------------- | ---------------------------------------------------------- |
+| `DF_CONFIG_PASSWORD`      | Supply the config encryption password for unattended runs. |
+| `DF_LOG_FILE=1`           | Write trading logs to a timestamped file under `logs/`.    |
+| `DF_NO_UPDATE_NOTIFIER=1` | Disable release update checks.                             |
+| `DF_TELEMETRY=0`          | Disable anonymous operational telemetry.                   |
+| `DF_ACCOUNTS_CONCURRENCY` | Limit concurrent account requests; defaults to `3`.        |
+| `DF_NO_BANNER=1`          | Hide the startup banner.                                   |
+| `CAPTCHA_KEY`             | Use a personal Astrum solver key for Omni.                 |
+| `LOGURU_LEVEL`            | Set the log level, for example `INFO` or `DEBUG`.          |
 
 ## Risk disclosure
 
@@ -522,7 +550,6 @@ Delta-farmer is provided as-is, without a guarantee of profit, points, airdrop e
 - Follow [@uid127 on X](https://x.com/uid127) for project updates.
 - Read the [Telegram channel](https://t.me/eazyrekt) for release notes and farming updates.
 - Ask questions in the [Telegram chat](https://t.me/+JPqp0bteCWwzMDJk).
-- [Support development or buy a Supporter subscription](https://t.me/deltafarm_bot).
 - Report reproducible defects through [GitHub Issues](https://github.com/vladkens/delta-farmer/issues).
 
 Delta-farmer is released under the [MIT License](LICENSE).

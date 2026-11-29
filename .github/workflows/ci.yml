@@ -2,10 +2,17 @@ name: ci
 
 on:
   push:
-    branches: ["**"]
+    branches: [main, develop]
+  pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
+
+# A release commit gets its own group, so a later push never cancels its release; PR runs cancel each other.
+concurrency:
+  group: ${{ github.workflow }}-${{ startsWith(github.event.head_commit.message, 'release:') && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   check:
@@ -20,54 +27,53 @@ jobs:
 
       - run: make check
 
-  release:
-    if: ${{ github.ref == 'refs/heads/main' && startsWith(github.event.head_commit.message, 'release:') }}
+  # A release PR, titled `release: vX.Y.Z`: its version, changelog section and tag are checked before the merge.
+  release-pr:
+    if: startsWith(github.event.pull_request.title, 'release:')
     runs-on: ubuntu-latest
-    needs: check
-    permissions:
-      contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
           persist-credentials: false
 
-      - name: Check release commit matches pyproject.toml version
-        id: release
-        env:
-          COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
-        run: |
-          TITLE="${COMMIT_MESSAGE%%$'\n'*}"
-          TAG="v$(grep '^version = ' pyproject.toml | cut -d'"' -f2)"
-          if [ "$TITLE" != "release: $TAG" ]; then
-            echo "Error: expected commit title 'release: $TAG', got '$TITLE'"
-            exit 1
-          fi
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+      - uses: vladkens/actions/release-check@v1
 
-      - name: Extract changelog entry
-        env:
-          TAG: ${{ steps.release.outputs.tag }}
-        run: |
-          awk -v tag="$TAG" '/^## / { found = ($2 == tag); next } found && $0 != "---"' changelog.md > release_notes.txt
-          if ! grep -q '^- [^[:space:]]' release_notes.txt; then
-            echo "Error: no changes listed in changelog for $TAG"
-            exit 1
-          fi
+  # The squash-merged release PR on main: tag it and publish its GitHub release, then merge it into develop,
+  # so the next release PR from develop carries only new work.
+  release:
+    if: github.ref == 'refs/heads/main'
+    needs: check
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - id: commit
+        uses: vladkens/actions/release-commit@v1
 
-      - name: Create tag and GitHub release
+      - if: steps.commit.outputs.release == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # develop's history, for the merge
+
+      - id: check
+        if: steps.commit.outputs.release == 'true'
+        uses: vladkens/actions/release-check@v1
+        with:
+          releasers: ${{ github.repository_owner }}
+
+      - if: steps.commit.outputs.release == 'true'
+        uses: vladkens/actions/github-release@v1
+        with:
+          tag: ${{ steps.check.outputs.tag }}
+          notes: ${{ steps.check.outputs.notes }}
+
+      - name: Merge the release into develop
+        if: steps.commit.outputs.release == 'true'
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ steps.release.outputs.tag }}
+          TAG: ${{ steps.check.outputs.tag }}
         run: |
-          if git rev-parse --verify --quiet "refs/tags/$TAG" >/dev/null; then
-            if [ "$(git rev-parse "refs/tags/$TAG^{commit}")" != "$GITHUB_SHA" ]; then
-              echo "Error: tag $TAG already points to another commit"
-              exit 1
-            fi
-          fi
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "Release $TAG already exists"
-          else
-            gh release create "$TAG" --target "$GITHUB_SHA" --title "$TAG" --notes-file release_notes.txt
-          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch develop
+          git merge --no-edit -m "Merge $TAG into develop" "$GITHUB_SHA"
+          git push origin develop

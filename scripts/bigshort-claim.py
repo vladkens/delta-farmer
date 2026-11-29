@@ -64,7 +64,6 @@ from lib.evm import (
     MAX_TX_FEE_WEI,
     RPC,
     EvmToken,
-    RelayQuote,
     check_chain,
     create_rpc,
     fee_cap,
@@ -73,13 +72,14 @@ from lib.evm import (
     prepare_tx,
     read_contract,
     relay_swap,
+    review_relay_swap,
     sign_tx,
     to_addr,
     wait_receipt,
 )
 from lib.http import ApiError, AsyncHttp, HttpMethod
 from lib.models import AccountConfig
-from lib.utils import confirm, parse_eth_key
+from lib.utils import parse_eth_key
 
 ORIGIN = "https://airdrop.bigshort.xyz"
 REFERRAL_CODE = "EVM-S6VK"
@@ -236,30 +236,6 @@ async def settle_claim(api: Airdrop, rpc: RPC, identity: dict, tx_hash: str, pen
     print(f"Claim confirmed: {BSC.tx_url(tx_hash)}")
 
 
-def review_swap_quote(origin: EvmToken, target: EvmToken, quote: RelayQuote) -> bool:
-    sold = Decimal(quote.input_amount).scaleb(-origin.decimals)
-    received = Decimal(quote.output_amount).scaleb(-target.decimals)
-    minimum = Decimal(quote.minimum_output_amount).scaleb(-target.decimals)
-    assert quote.input_usd is not None
-    assert quote.output_usd is not None
-    loss_pct = quote.loss_usd / quote.input_usd * 100
-    gas = Decimal(quote.required_gas).scaleb(-BSC.native_token.decimals)
-    print(f"Swap on BSC: {sold.normalize():,f} {origin.symbol} (${quote.input_usd:,.2f})")
-    print(f"Receive: {received.normalize():,f} {target.symbol} (${quote.output_usd:,.2f})")
-    print(
-        f"Minimum received: {minimum.normalize():,f} {target.symbol} "
-        f"(${quote.minimum_output_usd:,.2f})"
-    )
-    print(
-        f"Estimated loss at minimum output: ${quote.loss_usd:,.2f} ({loss_pct:.2f}%); "
-        f"automatic limit: ${quote.loss_limit_usd:,.2f}"
-    )
-    print(f"Gas budget (estimate, paid separately): {gas:.8f} BNB")
-    if quote.loss_usd > quote.loss_limit_usd:
-        return confirm("Loss exceeds the automatic limit. Execute this swap anyway?")
-    return confirm("Execute this swap?")
-
-
 async def swap_claimed_token(
     account: LocalAccount, proxy: str | None, token: dict, swap: str | None
 ) -> None:
@@ -284,7 +260,7 @@ async def swap_claimed_token(
             return
         swap = {"1": "USDT", "2": "BNB"}[choice]
     target = SWAP_TARGETS[swap]
-    review = partial(review_swap_quote, origin, target) if interactive else None
+    review = partial(review_relay_swap, BSC, origin, target) if interactive else None
     try:
         result = await relay_swap(
             account, BSC, origin, target, "max", proxy, SWAP_MIN_USD, review_quote=review

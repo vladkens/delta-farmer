@@ -13,9 +13,11 @@ from eth_account.types import TransactionDictType
 from eth_utils import keccak, to_checksum_address
 from pydantic import AliasPath, BaseModel, Field
 
+from . import telemetry
 from .decorators import retry_on
 from .http import ApiError, AsyncHttp
 from .logger import logger
+from .utils import confirm
 
 # Adapted from https://github.com/vladkens/web3-cybil-tools
 
@@ -131,15 +133,6 @@ HYPEREVM = EvmNetwork(
         "USDT": EvmToken("USDT", "0xb8ce59fc3717ada4c02eadf9682a9e934f625ebb", 6),
     },
 )
-ETHEREAL = EvmNetwork(
-    name="ethereal",
-    chain_id=5_064_014,
-    rpc_url="https://rpc.ethereal.trade",
-    explorer_url="https://explorer.ethereal.trade",
-    native_token=EvmToken("USDe", ZERO_ADDRESS, 18),
-    short_name="ETHE",
-    stables={},
-)
 
 EVM_NETWORKS = {
     network.code: network
@@ -151,7 +144,6 @@ EVM_NETWORKS = {
         ARBITRUM,
         ROBINHOOD,
         HYPEREVM,
-        ETHEREAL,
     )
 }
 
@@ -318,33 +310,6 @@ async def get_evm_balances(
         balances[token] = Decimal(value).scaleb(-token.decimals)
 
     return balances
-
-
-async def get_usdc_destination(owner: str, proxy: str | None = None) -> EvmNetwork:
-    networks = [network for network in EVM_NETWORKS.values() if "USDC" in network.stables]
-    results = await asyncio.gather(
-        *(
-            get_evm_balances(network, owner, tuple(network.stables.values()), proxy)
-            for network in networks
-        ),
-        return_exceptions=True,
-    )
-    balances: list[tuple[EvmNetwork, Decimal]] = []
-    for network, result in zip(networks, results, strict=True):
-        if isinstance(result, BaseException):
-            if not isinstance(result, Exception):
-                raise result
-            logger.warning(f"{network.name.title()} balances unavailable: {result}")
-            continue
-
-        balances.append((network, sum(result.values(), Decimal(0))))
-
-    if not balances:
-        raise ApiError("No destination balances available for the USDC bridge")
-
-    # Prefer Arbitrum when balances are equal, including an empty wallet.
-    network, _balance = max(balances, key=lambda row: (row[1], row[0] == ARBITRUM))
-    return network
 
 
 async def dynamic_fee_params(rpc: RPC) -> dict:
@@ -582,7 +547,10 @@ class RelayQuote(BaseModel):
         Decimal(0), validation_alias=AliasPath("details", "currencyGasTopup", "amountUsd")
     )
     quoted_gas: str | int | None = Field(None, validation_alias=AliasPath(*_RELAY_GAS))
-    time_estimate: int = Field(0, validation_alias=AliasPath("details", "timeEstimate"), ge=0)
+    # Seconds; a same-network swap gets a fractional estimate such as 0.36.
+    time_estimate: Decimal = Field(
+        Decimal(0), validation_alias=AliasPath("details", "timeEstimate"), ge=0
+    )
     steps: list[RelayStep]
     gas_buffer_pct: int = Field(RELAY_GAS_BUFFER_PCT, exclude=True, ge=0)
 
@@ -770,6 +738,36 @@ async def relay_swap(
     )
 
 
+def review_relay_swap(
+    network: EvmNetwork, origin: EvmToken, target: EvmToken, quote: RelayQuote
+) -> bool:
+    """Print a same-network swap quote and ask whether to execute it."""
+    sold = Decimal(quote.input_amount).scaleb(-origin.decimals)
+    received = Decimal(quote.output_amount).scaleb(-target.decimals)
+    minimum = Decimal(quote.minimum_output_amount).scaleb(-target.decimals)
+    assert quote.input_usd is not None
+    assert quote.output_usd is not None
+    loss_pct = quote.loss_usd / quote.input_usd * 100
+    gas = Decimal(quote.required_gas).scaleb(-network.native_token.decimals)
+    print(
+        f"Swap on {network.short_name}: {sold.normalize():,f} {origin.symbol} "
+        f"(${quote.input_usd:,.2f})"
+    )
+    print(f"Receive: {received.normalize():,f} {target.symbol} (${quote.output_usd:,.2f})")
+    print(
+        f"Minimum received: {minimum.normalize():,f} {target.symbol} "
+        f"(${quote.minimum_output_usd:,.2f})"
+    )
+    print(
+        f"Estimated loss at minimum output: ${quote.loss_usd:,.2f} ({loss_pct:.2f}%); "
+        f"automatic limit: ${quote.loss_limit_usd:,.2f}"
+    )
+    print(f"Gas budget (estimate, paid separately): {gas:.8f} {network.native_token.symbol}")
+    if quote.loss_usd > quote.loss_limit_usd:
+        return confirm("Loss exceeds the automatic limit. Execute this swap anyway?")
+    return confirm("Execute this swap?")
+
+
 async def _relay_execute(
     account: LocalAccount,
     origin_network: EvmNetwork,
@@ -861,6 +859,11 @@ async def _relay_execute(
         for step in quote.steps:
             await _execute_relay_step(http, rpc, origin_network, account, step)
 
+    if quote.input_usd is not None:
+        props = relay_telemetry(origin_network, destination_network, quote.input_usd)
+        telemetry.track("relay_executed", props)
+        await telemetry.flush()
+
     try:
         balances = await get_evm_balances(
             destination_network,
@@ -898,6 +901,14 @@ def validate_relay_quote(quote: RelayQuote, minimum_usd: Decimal = Decimal(0)) -
             f"Relay route loss is too high: ${quote.loss_usd:,.2f} ({loss_pct:.2f}%; "
             f"limit ${quote.loss_limit_usd:,.2f})"
         )
+
+
+def relay_telemetry(origin: EvmNetwork, destination: EvmNetwork, input_usd: Decimal) -> dict:
+    """What telemetry learns of an executed route: its kind and a USD range, no networks."""
+    return {
+        "relay_route": "swap" if origin == destination else "bridge",
+        "relay_usd_range": telemetry.usd_range(input_usd),
+    }
 
 
 async def transfer_evm_asset(
