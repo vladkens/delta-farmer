@@ -8,7 +8,9 @@ the scheme of the official SDK's `get_accounts`). Nothing is onboarded and no AP
 created: a wallet without an Extended account is reported and skipped.
 
 Spend is balance-derived: deposits − withdrawals (net of their fees) − what is still on the
-account. Internal sub-account transfers are reported apart and never counted as spend.
+account. Internal sub-account transfers are reported apart and never counted as spend. Only
+operations in the collateral asset (USD) count: an XTEN airdrop withdrawal moves tokens, not
+dollars.
 `--fees` adds the trade fees and funding actually paid, as a cross-check of that number.
 
 History (operations, trades, funding) and the points snapshot are cached per wallet and
@@ -60,6 +62,7 @@ class ExtendedOperation(BaseModel):
 
     id: str
     kind: str
+    asset: int  # an id from /api/v1/info/assets
     created_at: datetime
     amount: Decimal
     fee: Decimal
@@ -247,6 +250,7 @@ class ExtendedClient:
             ExtendedOperation(
                 id=str(row["id"]),
                 kind=str(row.get("type") or ""),
+                asset=int(row["asset"]),
                 created_at=_row_time(row, "time"),
                 amount=Decimal(str(row.get("amount") or 0)),
                 fee=Decimal(str(row.get("fee") or 0)),
@@ -328,7 +332,8 @@ def _store_path(address: str, sub_id: int, kind: str) -> str:
 async def sync_operations(
     client: ExtendedClient, address: str, sub_id: int, ttl: int
 ) -> DataStore[ExtendedOperation]:
-    store = DataStore(_store_path(address, sub_id, "ops"), model=ExtendedOperation)
+    # Not "ops": those caches predate the asset id, so their airdrop rows would pass as dollars.
+    store = DataStore(_store_path(address, sub_id, "operations"), model=ExtendedOperation)
     return await store.sync(lambda since: client.operations(sub_id, since), ttl_sec=ttl)
 
 
@@ -361,8 +366,27 @@ async def sync_points(client: ExtendedClient, address: str, sub_id: int, ttl: in
     return records[0] if records else {}
 
 
-def apply_operations(sub: SubAccount, ops: list[ExtendedOperation]) -> None:
+async def collateral_assets(proxy: str | None) -> set[int]:
+    """Ids of the collateral assets, the only ones whose operations move dollars."""
+    http = AsyncHttp(baseurl=BASE_URL, headers={"accept": "application/json"}, proxy=proxy)
+    try:
+        rep = await http.request("GET", "/api/v1/info/assets")
+    finally:
+        await http.close()
+
+    obj = rep.json() if rep.status_code == 200 else {}
+    ids = {int(x["id"]) for x in obj.get("data") or [] if x.get("isCollateral")}
+    if not ids:
+        raise RuntimeError(f"GET /api/v1/info/assets: {rep.status_code} {rep.text.strip()[:300]}")
+
+    return ids
+
+
+def apply_operations(sub: SubAccount, ops: list[ExtendedOperation], collateral: set[int]) -> None:
     for op in ops:
+        if op.asset not in collateral:
+            continue
+
         if op.kind == "DEPOSIT":
             sub.deposits += op.amount
         elif op.kind == "WITHDRAWAL":
@@ -373,7 +397,12 @@ def apply_operations(sub: SubAccount, ops: list[ExtendedOperation]) -> None:
 
 
 async def load_wallet(
-    cfg: AccountConfig, proxy: str | None, *, with_fees: bool = False, force: bool = False
+    cfg: AccountConfig,
+    proxy: str | None,
+    collateral: set[int],
+    *,
+    with_fees: bool = False,
+    force: bool = False,
 ) -> Wallet:
     client = ExtendedClient(cfg.privkey.get_secret_value(), proxy)
     wallet = Wallet(name=cfg.name, address=client.account.address)
@@ -404,7 +433,7 @@ async def load_wallet(
             positions = await client.get("/api/v1/user/positions", sub.id) or []
             sub.positions = len(positions)
             ops = await sync_operations(client, addr, sub.id, ttl)
-            apply_operations(sub, ops.get_all())
+            apply_operations(sub, ops.get_all(), collateral)
             sub.synced_at = ops.get_last_sync()
             if with_fees:
                 trades = await sync_trades(client, addr, sub.id, ttl)
@@ -565,12 +594,19 @@ async def run(args: argparse.Namespace) -> int:
             seen.setdefault(addr, cfg)
 
     print(f"Checking {len(seen)} EVM wallets from {', '.join(paths)}", file=sys.stderr)
+    first = next(iter(seen.values()), None)
+    try:
+        collateral = await collateral_assets(None if args.no_proxy or not first else first.proxy)
+    except Exception as e:
+        print(f"Failed to read Extended assets: {e}", file=sys.stderr)
+        return 1
+
     sem = asyncio.Semaphore(CONCURRENCY)
 
     async def one(cfg: AccountConfig) -> Wallet:
         async with sem:
             proxy = None if args.no_proxy else cfg.proxy
-            return await load_wallet(cfg, proxy, with_fees=args.fees, force=args.force)
+            return await load_wallet(cfg, proxy, collateral, with_fees=args.fees, force=args.force)
 
     wallets = await asyncio.gather(*(one(cfg) for cfg in seen.values()))
     print_report(list(wallets), args.epochs, args.fees)
