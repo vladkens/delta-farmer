@@ -27,7 +27,8 @@ jobs:
 
       - run: make check
 
-  # A release PR, titled `release: vX.Y.Z`: its version, changelog section and tag are checked before the merge.
+  # A release PR into develop, titled `release: vX.Y.Z`: its version, changelog section and tag are checked
+  # before the merge.
   release-pr:
     if: startsWith(github.event.pull_request.title, 'release:')
     runs-on: ubuntu-latest
@@ -38,10 +39,10 @@ jobs:
 
       - uses: vladkens/actions/release-check@v1
 
-  # The squash-merged release PR on main: tag it and publish its GitHub release, then merge it into develop,
-  # so the next release PR from develop carries only new work.
+  # The squash-merged release PR on develop: main moves forward to that very commit, so both branches share
+  # every commit, then the commit is tagged and gets its GitHub release.
   release:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/develop'
     needs: check
     runs-on: ubuntu-latest
     permissions:
@@ -49,11 +50,13 @@ jobs:
     steps:
       - id: commit
         uses: vladkens/actions/release-commit@v1
+        with:
+          branch: develop
 
       - if: steps.commit.outputs.release == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0 # develop's history, for the merge
+          fetch-depth: 0 # main's commit, without which git refuses the push to main
 
       - id: check
         if: steps.commit.outputs.release == 'true'
@@ -61,19 +64,13 @@ jobs:
         with:
           releasers: ${{ github.repository_owner }}
 
+      # A plain push only fast-forwards: it fails, publishing nothing, if main has a commit develop lacks.
+      - name: Move main to the release
+        if: steps.commit.outputs.release == 'true'
+        run: git push origin "$GITHUB_SHA:refs/heads/main"
+
       - if: steps.commit.outputs.release == 'true'
         uses: vladkens/actions/github-release@v1
         with:
           tag: ${{ steps.check.outputs.tag }}
           notes: ${{ steps.check.outputs.notes }}
-
-      - name: Merge the release into develop
-        if: steps.commit.outputs.release == 'true'
-        env:
-          TAG: ${{ steps.check.outputs.tag }}
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git switch develop
-          git merge --no-edit -m "Merge $TAG into develop" "$GITHUB_SHA"
-          git push origin develop
