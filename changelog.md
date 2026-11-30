@@ -1,3 +1,34 @@
+## v0.12.0 – 2026-11-30
+
+### Breaking Changes
+
+- Removed the Ethereal and HyENA launchers, since both projects have closed; `scripts/weekly.py` still reports their cached history.
+- Removed the Supporter subscription and the `license` command, since the paid program has closed (#4).
+
+### Features
+
+- Added a hedge between Lighter on Robinhood Chain and Lighter Core within one wallet, for the points program's 2.5x hedge boost: `long_exchange` on a pool names the deployment that holds the long leg, and `info` and `stats` show each deployment in its own table. In live runs it has not paid off well so far, so treat it as an experiment (#1).
+- Added `trade --cycles N` to stop a run after N cycles that traded, closing positions through the normal cleanup (#2).
+- Added `scripts/extended-claim.py` for the Extended XTEN airdrop: it shows each wallet's allocation, signs the Terms and claims, withdraws XTEN to the wallet's own address, and swaps it for USDC through Relay after a quote review for each wallet (#5).
+- Added `scripts/extended-points.py`, a read-only report of Extended points and balances per wallet (#5).
+
+### Fixes
+
+- Fixed baskets whose legs did not balance being traded after only a warning, which left a directional position for the whole trade; such a basket is now refused before any order (#3).
+- Fixed the entry spread gate counting the best order book levels once per account instead of once per exchange, which understated the entry cost (#3).
+- Fixed `trade` failing to start while a configured market was closed for its trading hours.
+- Fixed Relay swaps within one network failing when Relay returned a fractional time estimate (#5).
+
+### Improvements
+
+- Pools that mix exchanges now price and round each leg on its own exchange, and skip a symbol whose lot sizes cannot be matched instead of failing every cycle (#3).
+- `DF_NO_BANNER=1` now hides the startup banner for everyone (#4).
+- Telemetry now reports each Relay swap or bridge as a route kind and a USD range, never the amount; `DF_TELEMETRY=0` still disables it (#6).
+
+**Full Changelog**: https://github.com/vladkens/delta-farmer/compare/v0.11.1...v0.12.0
+
+---
+
 ## v0.11.1 – 2026-10-28
 
 ### Fixes
