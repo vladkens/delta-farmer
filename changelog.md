@@ -1,3 +1,13 @@
+## v0.12.1 – 2026-11-30
+
+### Fixes
+
+- Fixed `scripts/extended-points.py` counting XTEN airdrop withdrawals as dollars, which made spend and the cost per point too low or even negative; the first run after the update reloads each wallet's history (#9).
+
+**Full Changelog**: https://github.com/vladkens/delta-farmer/compare/v0.12.0...v0.12.1
+
+---
+
 ## v0.12.0 – 2026-11-30
 
 ### Breaking Changes
