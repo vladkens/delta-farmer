@@ -36,4 +36,4 @@ Delta Farmer opens delta-neutral perpetual positions across exchanges to generat
 ## Workflow
 
 - Users update with `git pull` on `main`, so `main` holds only releases. Each feature or fix goes into `develop` as a squash-merged PR.
-- A release is a `release/vX.Y.Z` branch from `develop` with the `pyproject.toml` version and its `changelog.md` section, opened as a PR into `main` titled `release: vX.Y.Z`. Once it is squash-merged, CI tags it, publishes the GitHub release and merges `main` back into `develop`.
+- A release is a PR into `develop` titled `release: vX.Y.Z`, with the `pyproject.toml` version and its `changelog.md` section. Once it is squash-merged, CI moves `main` forward to that commit, tags it and publishes the GitHub release, so `main` and `develop` share every commit.
