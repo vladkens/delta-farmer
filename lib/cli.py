@@ -50,6 +50,22 @@ def eprint(*args, **kwargs):
     print(*args, **kwargs, file=sys.stderr)
 
 
+def select_account[T: AddressClient](
+    all_accs: list[T], act_accs: list[T], name: str | None
+) -> list[T]:
+    """The enabled accounts, or the one named by `-a`, which must be enabled."""
+    if name is None:
+        return act_accs
+
+    account = next((acc for acc in all_accs if acc.name == name), None)
+    if account is None:
+        raise AppError(f"Account not found: {name}")
+    if account not in act_accs:
+        raise AppError(f"Account is disabled: {name}")
+
+    return [account]
+
+
 def noop_command(exchange: str, command: str) -> None:
     raise AppError(
         f"{command.capitalize()} is not implemented for {exchange}. "

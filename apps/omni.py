@@ -11,9 +11,8 @@ from typing import Self
 from pydantic import Field, SecretStr, field_validator
 
 from clients.omni import OmniClient, OmniCompetitionStatus, OmniPoint
-from lib.cli import create_cli, run_app, setup_app
+from lib.cli import create_cli, run_app, select_account, setup_app
 from lib.crypto import decrypt_value, is_encrypted
-from lib.errors import AppError
 from lib.http import ApiError
 from lib.store import DataStore
 from lib.table import AutoTable, Column, PeriodRow, render_stats
@@ -153,23 +152,6 @@ async def print_stats(accs: list[OmniClient], period="week", filter_period="all"
 
 def setup_competition_cli(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--join", action="store_true", help=argparse.SUPPRESS)
-
-
-def _select_account(
-    all_accs: list[OmniClient],
-    act_accs: list[OmniClient],
-    name: str | None,
-) -> list[OmniClient]:
-    if name is None:
-        return act_accs
-
-    account = next((acc for acc in all_accs if acc.name == name), None)
-    if account is None:
-        raise AppError(f"Account not found: {name}")
-    if account not in act_accs:
-        raise AppError(f"Account is disabled: {name}")
-
-    return [account]
 
 
 CompetitionRow = tuple[OmniClient, OmniCompetitionStatus | None, str | None]
@@ -330,10 +312,10 @@ async def main():
         case "competition":
             await run_competition(all_accs, auto_join=cli.join)
         case "deposit":
-            accounts = _select_account(all_accs, act_accs, cli.account)
+            accounts = select_account(all_accs, act_accs, cli.account)
             await run_deposits(accounts, cfg)
         case "withdraw":
-            accounts = _select_account(all_accs, act_accs, cli.account)
+            accounts = select_account(all_accs, act_accs, cli.account)
             await run_withdrawals(
                 accounts,
                 cfg,
