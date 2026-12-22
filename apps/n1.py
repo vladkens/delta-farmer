@@ -83,7 +83,7 @@ async def print_info(accs: list[N1Client]):
         p = await acc.profile() if await acc.registered() else None
         a = short_addr(acc.address)
         if not p:
-            return ("✗", acc.name, a, None, None, None, None)
+            return ("✗", acc.name, a, 0, 0, 0, 0)
         return ("✓", acc.name, a, p.volume, -p.pnl, p.points, p.balance)
 
     for r in await gather_accs(accs, row):
