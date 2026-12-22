@@ -105,6 +105,7 @@ def _make_plan[T: WithdrawalClient](
     info: WithdrawalInfo,
     target: Decimal | None,
     minimum: Decimal,
+    quantity: Decimal | None = None,
 ) -> WithdrawalPlanItem[T]:
     available = withdrawal_limit(
         info.balance, info.available, info.fee, fee_included=info.fee_included
@@ -132,6 +133,10 @@ def _make_plan[T: WithdrawalClient](
     # The balance keeps the target after the whole debit, fee included.
     fee_on_top = Decimal(0) if info.fee_included else info.fee
     requested = available if target is None else min(info.balance - target - fee_on_top, available)
+    if quantity is not None:
+        if quantity > available:
+            return item(Decimal(0), f"safe amount <${quantity:,.2f}")
+        requested = quantity
     if target is not None and info.balance - target < minimum:
         return item(Decimal(0), "gap below minimum")
 
@@ -161,7 +166,12 @@ async def run_withdrawals[T: WithdrawalClient](
     cfg: DepositConfig,
     *,
     withdraw_full: bool = False,
+    quantity: Decimal | None = None,
 ) -> None:
+    if quantity is not None:
+        if quantity <= 0:
+            raise AppError("Withdrawal quantity must be positive")
+        withdraw_full = True
     if not withdraw_full and cfg.balance_target is None:
         raise AppError("Set balance_target in config")
     if not accounts:
@@ -174,7 +184,7 @@ async def run_withdrawals[T: WithdrawalClient](
         info = await account.withdrawal_info()
         asset = asset or info
         target = None if withdraw_full else balance_target(cfg)
-        rows.append(_make_plan(account, info, target, cfg.deposit_min_amount))
+        rows.append(_make_plan(account, info, target, cfg.deposit_min_amount, quantity))
 
     assert asset is not None
     network = asset.network.name.title()
@@ -188,7 +198,9 @@ async def run_withdrawals[T: WithdrawalClient](
     fee = f"${asset.fee:,.2f}" + (" from amount" if asset.fee_included else "")
 
     print(f"Network: {network}, token: {asset.token.symbol}")
-    if withdraw_full:
+    if quantity is not None:
+        print(f"Withdrawal: ${quantity:,.2f} per account, minimum: ${minimum:,.2f}, fee: {fee}")
+    elif withdraw_full:
         print(f"Withdrawal: full balance, minimum: ${minimum:,.2f}, fee: {fee}, delay: {delay}")
     else:
         print(

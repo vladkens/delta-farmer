@@ -132,7 +132,7 @@ async def main():
             noop_command("Pacifica", cli.command)
         case "withdraw":
             accounts = select_account(all_accs, act_accs, cli.account)
-            await run_withdrawals(accounts, cfg, withdraw_full=cli.full)
+            await run_withdrawals(accounts, cfg, withdraw_full=cli.full, quantity=cli.quantity)
 
 
 if __name__ == "__main__":

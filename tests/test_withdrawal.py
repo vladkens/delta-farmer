@@ -55,10 +55,17 @@ def config(target: int | None = None, minimum: int = 10) -> DepositConfig:
     )
 
 
-async def run(monkeypatch, account: Account, cfg: DepositConfig, *, full: bool = False) -> None:
+async def run(
+    monkeypatch,
+    account: Account,
+    cfg: DepositConfig,
+    *,
+    full: bool = False,
+    quantity: Decimal | None = None,
+) -> None:
     monkeypatch.setattr(withdrawal_strategy, "confirm", Mock(return_value=True))
     monkeypatch.setattr(withdrawal_strategy.asyncio, "sleep", AsyncMock())
-    await run_withdrawals([account], cfg, withdraw_full=full)
+    await run_withdrawals([account], cfg, withdraw_full=full, quantity=quantity)
 
 
 def test_fee_on_top_is_kept_out_of_the_limit():
@@ -121,3 +128,25 @@ async def test_a_destination_without_chain_id_prints_only_its_name(monkeypatch, 
     assert "Network: Solana, token: USDC" in out
     assert "fee: $1.00 from amount" in out
     assert account.sent == [Decimal(20)]
+
+
+@pytest.mark.parametrize(
+    ("balance", "fee_included", "sent", "status"),
+    [
+        ("100", False, ["10"], "withdraw"),
+        ("100", True, ["10"], "withdraw"),
+        # The fee on top must still fit beside the amount.
+        ("10.5", False, [], "safe amount <$10.00"),
+        ("5", True, [], "safe amount <$10.00"),
+    ],
+    ids=["on-top", "included", "on-top-short", "included-short"],
+)
+async def test_quantity_withdraws_that_amount(
+    monkeypatch, capsys, balance, fee_included, sent, status
+):
+    account = Account("acc", info(balance, fee=Decimal(1), fee_included=fee_included))
+
+    await run(monkeypatch, account, config(minimum=0), quantity=Decimal(10))
+
+    assert account.sent == [Decimal(x) for x in sent]
+    assert status in capsys.readouterr().out

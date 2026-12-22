@@ -527,7 +527,7 @@ async def main():
             case "withdraw":
                 accounts = _select_withdrawal(all_accs, act_accs, cores, cli.account)
                 ready = await ready_accounts(accounts, "withdraw")
-                await run_withdrawals(ready, cfg, withdraw_full=cli.full)
+                await run_withdrawals(ready, cfg, withdraw_full=cli.full, quantity=cli.quantity)
             case "useref":
                 accounts = select_account(all_accs, act_accs, cli.account)
                 await apply_referral_code(accounts, cli.code, cfg.balance_transfer_delay)

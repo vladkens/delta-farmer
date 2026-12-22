@@ -10,6 +10,7 @@ import sys
 import time
 import tomllib
 from collections.abc import Callable, Coroutine, Sequence
+from decimal import Decimal
 from typing import Any, Protocol
 
 from pydantic import BaseModel, Field
@@ -344,7 +345,11 @@ async def create_cli(
     deposit_parser.add_argument("-a", "--account", metavar="NAME", help="Use one enabled account")
     withdraw_parser = sub.add_parser("withdraw", help="Withdraw funds")
     withdraw_parser.add_argument("-a", "--account", metavar="NAME", help="Use one enabled account")
-    withdraw_parser.add_argument("--full", action="store_true", help="Withdraw the full balance")
+    withdraw_amount = withdraw_parser.add_mutually_exclusive_group()
+    withdraw_amount.add_argument("--full", action="store_true", help="Withdraw the full balance")
+    withdraw_amount.add_argument(
+        "-q", "--quantity", type=Decimal, metavar="USD", help="Withdraw this amount per account"
+    )
     for command, setup in (custom_commands or {}).items():
         parser = sub.add_parser(command, help=f"Run {command} tools")
         setup(parser)

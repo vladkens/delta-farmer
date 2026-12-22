@@ -159,7 +159,7 @@ uv run apps/omni.py close
 | `proxy`                                              | Усі активні застосунки               | Перевірити налаштовані проксі, публічні IP-адреси та затримку.                                   |
 | `move [SOURCE] [TARGET] [-a ACCOUNT] [-q QUANTITY]`  | Lighter, N1, Nado, Omni та RISE      | Показати баланси гаманців або виконати переказ в EVM чи на CEX.                                  |
 | `deposit [-a NAME]`                                  | Omni та Lighter                      | Поповнити біржові баланси до налаштованих цільових значень.                                      |
-| `withdraw [-a NAME] [--full]`                        | Omni, Lighter, Pacifica та RISE      | Вивести кошти до налаштованого залишку або весь безпечно доступний баланс.                       |
+| `withdraw [-a NAME] [--full \| -q USD]`              | Omni, Lighter, Pacifica та RISE      | Вивести кошти до налаштованого залишку або весь безпечно доступний баланс.                       |
 | `useref CODE [-a NAME]`                              | Lighter                              | Застосувати реферальний код до всіх увімкнених акаунтів або до одного вибраного.                 |
 | `competition`                                        | Omni                                 | Показати активне змагання та запропонувати реєстрацію придатних акаунтів.                        |
 | `clean`                                              | Усі активні застосунки               | Видалити локальний кеш історії біржі.                                                            |
@@ -441,7 +441,7 @@ uv run apps/omni.py deposit -a acc1
 
 #### Виведення
 
-Без `--full` команда зменшує біржовий баланс до `balance_target`. З `--full` вона виводить увесь безпечно доступний баланс і не потребує цільового значення:
+Без `--full` команда зменшує біржовий баланс до `balance_target`. З `--full` вона виводить увесь безпечно доступний баланс і не потребує цільового значення. `-q USD` виводить цю суму з кожного вибраного акаунта, наприклад для пробного виведення перед повним:
 
 ```bash
 uv run apps/lighter.py withdraw
@@ -450,6 +450,7 @@ uv run apps/omni.py withdraw -a acc1
 uv run apps/omni.py withdraw --full
 uv run apps/lighter.py withdraw -a acc1@core --full
 uv run apps/pacifica.py withdraw --full
+uv run apps/rise.py withdraw -a acc1 -q 10
 ```
 
 Кошти надходять на власний гаманець акаунта: USDG у Robinhood Chain з Lighter, USDC в Arbitrum з Omni, Lighter Core і RISE, USDC у Solana з Pacifica. Pacifica та RISE беруть комісію із суми, а Omni та Lighter списують її зверху.

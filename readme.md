@@ -159,7 +159,7 @@ uv run apps/omni.py close
 | `proxy`                                      | All active launchers                 | Check configured proxies, public IPs, and latency.                               |
 | `move [SOURCE] [TARGET] [-a ACCOUNT] [-q QUANTITY]` | Lighter, N1, Nado, Omni, and RISE | Show wallet balances or execute an EVM move or CEX transfer.                     |
 | `deposit [-a NAME]`                          | Omni and Lighter                     | Top exchange balances up toward their configured targets.                        |
-| `withdraw [-a NAME] [--full]`                | Omni, Lighter, Pacifica, and RISE    | Withdraw toward configured targets or withdraw the full safe balance.            |
+| `withdraw [-a NAME] [--full \| -q USD]`      | Omni, Lighter, Pacifica, and RISE    | Withdraw toward configured targets or withdraw the full safe balance.            |
 | `useref CODE [-a NAME]`                      | Lighter                              | Apply a referral code to every enabled account or one selected account.           |
 | `competition`                                | Omni                                 | Show the active competition and offer to join eligible accounts.                 |
 | `clean`                                      | All active launchers                 | Delete locally cached exchange history.                                          |
@@ -441,7 +441,7 @@ The first Lighter deposit registers the account. Run `uv run apps/lighter.py log
 
 #### Withdrawals
 
-Without `--full`, withdrawals reduce each exchange balance toward `balance_target`. With `--full`, they withdraw the safe available balance and do not require a target:
+Without `--full`, withdrawals reduce each exchange balance toward `balance_target`. With `--full`, they withdraw the safe available balance and do not require a target. `-q USD` withdraws that amount from each selected account instead, for example a small test before a full withdrawal:
 
 ```bash
 uv run apps/lighter.py withdraw
@@ -450,6 +450,7 @@ uv run apps/omni.py withdraw -a acc1
 uv run apps/omni.py withdraw --full
 uv run apps/lighter.py withdraw -a acc1@core --full
 uv run apps/pacifica.py withdraw --full
+uv run apps/rise.py withdraw -a acc1 -q 10
 ```
 
 Funds go to the account's own wallet: USDG on Robinhood Chain from Lighter, USDC on Arbitrum from Omni, Lighter Core, and RISE, and USDC on Solana from Pacifica. Pacifica and RISE take their fee out of the amount, while Omni and Lighter charge it on top.

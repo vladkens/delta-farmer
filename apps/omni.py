@@ -320,6 +320,7 @@ async def main():
                 accounts,
                 cfg,
                 withdraw_full=cli.full,
+                quantity=cli.quantity,
             )
 
 
