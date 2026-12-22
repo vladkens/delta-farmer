@@ -20,7 +20,7 @@ Automated delta-neutral trading for crypto points farming. Run two-sided hedges 
 - 🎛️ **Flexible strategy controls** — configure markets, size, leverage, timing, entry rules, and risk limits
 - 👥 **Pools and parallel groups** — run independent strategies and periodically regroup accounts by balance
 - 🛡️ **Safer execution** — use market or maker-first orders with preflight checks and full-cycle cleanup
-- 💸 **Funding automation** — deposit on Omni or Lighter, withdraw from Omni, Lighter, Pacifica, or RISE, move assets across EVM networks, or send them to a CEX
+- 💸 **Funding automation** — deposit on Omni or Lighter, withdraw from Omni, Lighter, N1, Pacifica, or RISE, move assets across EVM networks, or send them to a CEX
 - 📊 **Monitoring and alerts** — track balances, positions, points, volume, and P/L with Telegram notifications
 
 ---
@@ -48,7 +48,7 @@ Each exchange has a launcher under `apps/`. Use the launcher name as `<app>` in 
 | App        | Exchange                                                          | Wallet | Deposit / withdraw | Extra tools                   |
 | ---------- | ----------------------------------------------------------------- | ------ | ------------------ | ----------------------------- |
 | `lighter`  | [Lighter on Robinhood Chain](https://robinhoodchain.lighter.xyz/) | EVM    | Yes                | Referral codes                |
-| `n1`       | [N1](https://app.n1.xyz/r/vladkens)                               | EVM    | —                  | —                             |
+| `n1`       | [N1](https://app.n1.xyz/r/vladkens)                               | EVM    | Withdraw only      | —                             |
 | `nado`     | [Nado](https://app.nado.xyz?join=yUAjz7a)                         | EVM    | —                  | —                             |
 | `omni`     | [Omni](https://omni.variational.io)                               | EVM    | Yes                | Competition status and opt-in |
 | `pacifica` | [Pacifica](https://app.pacifica.fi?referral=uid127)               | Solana | Withdraw only      | —                             |
@@ -159,7 +159,7 @@ uv run apps/omni.py close
 | `proxy`                                      | All active launchers                 | Check configured proxies, public IPs, and latency.                               |
 | `move [SOURCE] [TARGET] [-a ACCOUNT] [-q QUANTITY]` | Lighter, N1, Nado, Omni, and RISE | Show wallet balances or execute an EVM move or CEX transfer.                     |
 | `deposit [-a NAME]`                          | Omni and Lighter                     | Top exchange balances up toward their configured targets.                        |
-| `withdraw [-a NAME] [--full \| -q USD]`      | Omni, Lighter, Pacifica, and RISE    | Withdraw toward configured targets or withdraw the full safe balance.            |
+| `withdraw [-a NAME] [--full \| -q USD]`      | Omni, Lighter, N1, Pacifica, and RISE | Withdraw toward configured targets or withdraw the full safe balance.            |
 | `useref CODE [-a NAME]`                      | Lighter                              | Apply a referral code to every enabled account or one selected account.           |
 | `competition`                                | Omni                                 | Show the active competition and offer to join eligible accounts.                 |
 | `clean`                                      | All active launchers                 | Delete locally cached exchange history.                                          |
@@ -360,7 +360,7 @@ Before the first run:
 
 ## Funding and wallet tools
 
-The `deposit` command tops up exchange balances on Omni and Lighter, and `withdraw` pulls them back from Omni, Lighter, Pacifica, and RISE. The `move` command is available through every EVM launcher and handles wallet balances, cross-network routes, and transfers to per-account CEX deposit addresses. Each operation shows the complete plan and asks for confirmation before sending anything.
+The `deposit` command tops up exchange balances on Omni and Lighter, and `withdraw` pulls them back from Omni, Lighter, N1, Pacifica, and RISE. The `move` command is available through every EVM launcher and handles wallet balances, cross-network routes, and transfers to per-account CEX deposit addresses. Each operation shows the complete plan and asks for confirmation before sending anything.
 
 ### The `move` command
 
@@ -413,7 +413,7 @@ Cross-network and cross-asset moves use Relay. Routes longer than 10 minutes or 
 
 ### Deposits and withdrawals
 
-Automated deposits are supported by the Omni and Lighter clients, and withdrawals also by Pacifica and RISE.
+Automated deposits are supported by the Omni and Lighter clients, and withdrawals also by N1, Pacifica, and RISE.
 
 #### Deposits
 
@@ -441,7 +441,9 @@ The first Lighter deposit registers the account. Run `uv run apps/lighter.py log
 
 #### Withdrawals
 
-Without `--full`, withdrawals reduce each exchange balance toward `balance_target`. With `--full`, they withdraw the safe available balance and do not require a target. `-q USD` withdraws that amount from each selected account instead, for example a small test before a full withdrawal:
+Without `--full`, withdrawals reduce each exchange balance toward `balance_target`. With `--full`, they withdraw the safe available balance and do not require a target.
+
+`-q USD` withdraws that amount from each selected account instead. Start with a small test such as `withdraw -a acc1 -q 10`, check that the money reached your wallet, and only then run `--full`:
 
 ```bash
 uv run apps/lighter.py withdraw
@@ -449,11 +451,12 @@ uv run apps/lighter.py withdraw -a acc1 --full
 uv run apps/omni.py withdraw -a acc1
 uv run apps/omni.py withdraw --full
 uv run apps/lighter.py withdraw -a acc1@core --full
+uv run apps/n1.py withdraw -a acc1 -q 10
 uv run apps/pacifica.py withdraw --full
 uv run apps/rise.py withdraw -a acc1 -q 10
 ```
 
-Funds go to the account's own wallet: USDG on Robinhood Chain from Lighter, USDC on Arbitrum from Omni, Lighter Core, and RISE, and USDC on Solana from Pacifica. Pacifica and RISE take their fee out of the amount, while Omni and Lighter charge it on top.
+Funds go to the account's own wallet: USDG on Robinhood Chain from Lighter, USDC on Arbitrum from Omni, Lighter Core, RISE, and N1, and USDC on Solana from Pacifica. N1 sends through the web app's Unifold route, at least $5 per withdrawal. N1, Pacifica, and RISE take their fee out of the amount, while Omni and Lighter charge it on top.
 
 The plan accounts for exchange-reported availability and fees. Accounts with open positions or orders are identified before execution; a full withdrawal stops if any selected account is blocked.
 
