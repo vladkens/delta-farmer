@@ -18,6 +18,7 @@ from lib import utils
 from lib.decorators import bind_log_context, locked, retry, ttl_cache
 from lib.errors import AppError
 from lib.evm import (
+    ARBITRUM,
     ROBINHOOD,
     EvmNetwork,
     EvmToken,
@@ -51,6 +52,11 @@ WS_URL = "wss://api.rh.lighter.xyz/stream"
 
 DEPOSIT_CONTRACT = "0x94bAB9693Ba2f6358507eFfcbd372b0660AFfF9d"
 USDG_ASSET_INDEX = 3
+# Core fast withdrawals pay USDC out on Arbitrum.
+CORE_USDC_ASSET_INDEX = 3
+# The web apps' fast-withdrawal minimums; the API's min_withdrawal_amount is the secure route's.
+CORE_FAST_WITHDRAWAL_MIN = Decimal(4)
+ROBINHOOD_FAST_WITHDRAWAL_MIN = Decimal(1)
 DEPOSIT_RECEIPT_TIMEOUT_SEC = 5 * 60
 PERPS_ROUTE_TYPE = 0
 WITHDRAWAL_CREDIT_TIMEOUT_SEC = 10 * 60
@@ -96,6 +102,14 @@ class DepositNetwork:
     network: EvmNetwork
     token: EvmToken
     contract: str
+    asset_index: int
+    min_amount: Decimal
+
+
+@dataclass(frozen=True)
+class WithdrawalAsset:
+    network: EvmNetwork
+    token: EvmToken
     asset_index: int
     min_amount: Decimal
 
@@ -187,6 +201,19 @@ def _deposit_network(layer1: dict, assets: dict) -> DepositNetwork:
     )
 
 
+def _core_withdrawal_asset(assets: dict) -> WithdrawalAsset:
+    asset = utils.first([x for x in assets["asset_details"] if x["symbol"] == "USDC"])
+    token = ARBITRUM.stables["USDC"]
+    if (
+        asset is None
+        or asset["asset_id"] != CORE_USDC_ASSET_INDEX
+        or asset["l1_decimals"] != token.decimals
+    ):
+        raise ApiError("Unexpected Lighter Core withdrawal metadata")
+
+    return WithdrawalAsset(ARBITRUM, token, CORE_USDC_ASSET_INDEX, CORE_FAST_WITHDRAWAL_MIN)
+
+
 def to_domain_status(status: str) -> OrderStatus:
     if status == "filled":
         return OrderStatus.FILLED
@@ -224,7 +251,7 @@ def _has_integrator_approval(account: dict, config: dict) -> bool:
 
 @bind_log_context
 class LighterCoreClient:
-    """Core trading client; Robinhood extends it with its points and funding workflows."""
+    """Core trading and fast withdrawals; Robinhood extends it with its points and deposits."""
 
     exchange = "lighter_core"
     label = "Lighter Core"
@@ -926,6 +953,180 @@ class LighterCoreClient:
                 await asyncio.sleep(POLL_DELAY)
         raise ApiError(f"Lighter leverage update timed out for {symbol}")
 
+    # MARK: Withdrawals
+
+    @ttl_cache(3600)
+    async def withdrawal_asset(self) -> WithdrawalAsset:
+        return _core_withdrawal_asset(await self._call("GET", "/api/v1/assetDetails"))
+
+    async def _fast_withdrawal_info(self, account_index: int) -> FastWithdrawalInfo:
+        hdr = self._get_auth_headers(account_index)
+        res = await self._call(
+            "GET",
+            "/api/v1/fastwithdraw/info",
+            params={"account_index": account_index},
+            headers=hdr,
+        )
+        return FastWithdrawalInfo.model_validate(res)
+
+    async def _transfer_fee(self, account_index: int, to_account_index: int) -> int:
+        hdr = self._get_auth_headers(account_index)
+        pld = {"account_index": account_index, "to_account_index": to_account_index}
+        res = await self._call("GET", "/api/v1/transferFeeInfo", params=pld, headers=hdr)
+        return TransferFeeInfo.model_validate(res).transfer_fee_usdc
+
+    async def _withdrawal_blocker(self) -> str | None:
+        orders, positions = await asyncio.gather(self.orders(), self.positions())
+        if orders and positions:
+            return "open positions and orders"
+        if positions:
+            return "open positions"
+        if orders:
+            return "open orders"
+        return None
+
+    async def withdrawal_info(self) -> WithdrawalInfo:
+        account = WithdrawalAccountInfo.model_validate(await self.account_info())
+        account_index = account.account_index
+        fast, blocker = await asyncio.gather(
+            self._fast_withdrawal_info(account_index),
+            self._withdrawal_blocker(),
+        )
+        fee_units = await self._transfer_fee(account_index, fast.to_account_index)
+        asset = await self.withdrawal_asset()
+        fee = Decimal(fee_units).scaleb(-asset.token.decimals)
+        available = min(
+            account.available_balance,
+            fast.withdraw_limit,
+            fast.max_withdrawal_amount,
+        )
+        return WithdrawalInfo(
+            self.label,
+            asset.network,
+            asset.token,
+            account.collateral,
+            available,
+            unavailable=blocker,
+            fee=fee,
+            min_amount=asset.min_amount,
+        )
+
+    async def _wallet_balance(self, asset: WithdrawalAsset) -> Decimal:
+        balances = await get_evm_balances(
+            asset.network,
+            self.address,
+            (asset.token,),
+            self.proxy,
+        )
+        return balances[asset.token]
+
+    async def _submit_fast_withdrawal(
+        self,
+        account_index: int,
+        tx: SignedTx,
+    ) -> str:
+        hdr = self._get_auth_headers(account_index)
+        multipart = CurlMime.from_list(
+            [
+                {
+                    "name": "tx_info",
+                    "data": json.dumps(tx.info, separators=(",", ":")).encode(),
+                },
+                {"name": "to_address", "data": self.address.encode()},
+            ]
+        )
+        try:
+            res = await self._call(
+                "POST",
+                "/api/v1/fastwithdraw",
+                multipart=multipart,
+                headers=hdr,
+            )
+        finally:
+            multipart.close()
+
+        result = FastWithdrawalResult.model_validate(res)
+        tx_hash = result.tx_hash.removeprefix("0x").lower()
+        if tx_hash != tx.tx_hash:
+            raise ApiError(f"Lighter returned a different withdrawal hash: {tx_hash}")
+
+        return tx_hash
+
+    async def withdraw(self, amount: Decimal) -> str:
+        asset = await self.withdrawal_asset()
+        amount = withdrawal_amount(amount, asset.token.decimals)
+        logger.info(f"Withdraw {amount:,.2f} {asset.token.symbol}")
+        if amount < asset.min_amount:
+            raise ApiError(f"Minimum withdrawal is {asset.min_amount} {asset.token.symbol}")
+
+        details = await self.withdrawal_info()
+        if details.unavailable:
+            raise ApiError(f"Withdrawal blocked: {details.unavailable}")
+
+        account_index = await self._get_account_index()
+        fast = await self._fast_withdrawal_info(account_index)
+        fee_units = await self._transfer_fee(account_index, fast.to_account_index)
+        fee = Decimal(fee_units).scaleb(-asset.token.decimals)
+        available = min(
+            details.available,
+            fast.withdraw_limit,
+            fast.max_withdrawal_amount,
+        )
+        safe_amount = withdrawal_limit(details.balance, available, fee)
+        if amount > safe_amount:
+            raise ApiError(
+                f"Withdrawal exceeds safe {asset.token.symbol} amount: {safe_amount} < {amount}"
+            )
+
+        wallet_balance = await self._wallet_balance(asset)
+        amount_units = to_token_units(amount, asset.token)
+        nonce = self._next_nonce()
+        memo = bytes.fromhex(self.address[2:]) + bytes(12)
+        message = self.signer.transfer_message(
+            account_index,
+            self.api_key_index,
+            fast.to_account_index,
+            asset.asset_index,
+            PERPS_ROUTE_TYPE,
+            PERPS_ROUTE_TYPE,
+            amount_units,
+            fee_units,
+            memo,
+            nonce,
+        )
+        signature = self.account.sign_message(encode_defunct(text=message)).signature.hex()
+        tx = self.signer.sign_transfer(
+            account_index,
+            self.api_key_index,
+            fast.to_account_index,
+            asset.asset_index,
+            PERPS_ROUTE_TYPE,
+            PERPS_ROUTE_TYPE,
+            amount_units,
+            fee_units,
+            memo,
+            nonce,
+            nonce + TX_LIFETIME_MS,
+            signature,
+        )
+        tx_hash = await self._submit_fast_withdrawal(account_index, tx)
+        logger.info(f"Withdrawal submitted: {tx_hash}; waiting for wallet credit")
+
+        expected_balance = wallet_balance + amount
+        deadline = time.monotonic() + WITHDRAWAL_CREDIT_TIMEOUT_SEC
+        while time.monotonic() < deadline:
+            wallet_balance = await self._wallet_balance(asset)
+            if wallet_balance >= expected_balance:
+                logger.success(
+                    f"Withdrawal credited: {asset.token.symbol} wallet balance "
+                    f"{wallet_balance:,.2f}"
+                )
+                return tx_hash
+
+            await asyncio.sleep(WITHDRAWAL_POLL_DELAY)
+
+        raise ApiError(f"Lighter withdrawal credit timed out: {tx_hash}")
+
 
 @bind_log_context
 class LighterRobinhoodClient(LighterCoreClient):
@@ -1002,7 +1203,7 @@ class LighterRobinhoodClient(LighterCoreClient):
             "POST", "/api/v1/referral/use", data=pld, headers={"PreferAuthServer": "true"}
         )
 
-    # MARK: Robinhood deposits and withdrawals
+    # MARK: Robinhood deposits
 
     async def deposit_balance(self) -> Decimal:
         return await self.balance() if await self.registered() else Decimal(0)
@@ -1012,6 +1213,12 @@ class LighterRobinhoodClient(LighterCoreClient):
         layer1 = await self._call("GET", "/api/v1/layer1BasicInfo")
         assets = await self._call("GET", "/api/v1/assetDetails")
         return _deposit_network(layer1, assets)
+
+    async def withdrawal_asset(self) -> WithdrawalAsset:
+        info = await self.deposit_network()
+        return WithdrawalAsset(
+            info.network, info.token, info.asset_index, ROBINHOOD_FAST_WITHDRAWAL_MIN
+        )
 
     async def deposit_asset(self) -> DepositAsset:
         info = await self.deposit_network()
@@ -1062,171 +1269,6 @@ class LighterRobinhoodClient(LighterCoreClient):
         logger.success(f"Deposit credited: {info.network.tx_url(tx_hash)}")
 
         return tx_hash
-
-    async def _fast_withdrawal_info(self, account_index: int) -> FastWithdrawalInfo:
-        hdr = self._get_auth_headers(account_index)
-        res = await self._call(
-            "GET",
-            "/api/v1/fastwithdraw/info",
-            params={"account_index": account_index},
-            headers=hdr,
-        )
-        return FastWithdrawalInfo.model_validate(res)
-
-    async def _transfer_fee(self, account_index: int, to_account_index: int) -> int:
-        hdr = self._get_auth_headers(account_index)
-        pld = {"account_index": account_index, "to_account_index": to_account_index}
-        res = await self._call("GET", "/api/v1/transferFeeInfo", params=pld, headers=hdr)
-        return TransferFeeInfo.model_validate(res).transfer_fee_usdc
-
-    async def _withdrawal_blocker(self) -> str | None:
-        orders, positions = await asyncio.gather(self.orders(), self.positions())
-        if orders and positions:
-            return "open positions and orders"
-        if positions:
-            return "open positions"
-        if orders:
-            return "open orders"
-        return None
-
-    async def withdrawal_info(self) -> WithdrawalInfo:
-        account = WithdrawalAccountInfo.model_validate(await self.account_info())
-        account_index = account.account_index
-        fast, blocker = await asyncio.gather(
-            self._fast_withdrawal_info(account_index),
-            self._withdrawal_blocker(),
-        )
-        fee_units = await self._transfer_fee(account_index, fast.to_account_index)
-        asset = await self.deposit_network()
-        fee = Decimal(fee_units).scaleb(-asset.token.decimals)
-        available = min(
-            account.available_balance,
-            fast.withdraw_limit,
-            fast.max_withdrawal_amount,
-        )
-        return WithdrawalInfo(
-            self.label,
-            asset.network,
-            asset.token,
-            account.collateral,
-            available,
-            unavailable=blocker,
-            fee=fee,
-        )
-
-    async def _wallet_balance(self, asset: DepositNetwork) -> Decimal:
-        balances = await get_evm_balances(
-            asset.network,
-            self.address,
-            (asset.token,),
-            self.proxy,
-        )
-        return balances[asset.token]
-
-    async def _submit_fast_withdrawal(
-        self,
-        account_index: int,
-        tx: SignedTx,
-    ) -> str:
-        hdr = self._get_auth_headers(account_index)
-        multipart = CurlMime.from_list(
-            [
-                {
-                    "name": "tx_info",
-                    "data": json.dumps(tx.info, separators=(",", ":")).encode(),
-                },
-                {"name": "to_address", "data": self.address.encode()},
-            ]
-        )
-        try:
-            res = await self._call(
-                "POST",
-                "/api/v1/fastwithdraw",
-                multipart=multipart,
-                headers=hdr,
-            )
-        finally:
-            multipart.close()
-
-        result = FastWithdrawalResult.model_validate(res)
-        tx_hash = result.tx_hash.removeprefix("0x").lower()
-        if tx_hash != tx.tx_hash:
-            raise ApiError(f"Lighter returned a different withdrawal hash: {tx_hash}")
-
-        return tx_hash
-
-    async def withdraw(self, amount: Decimal) -> str:
-        asset = await self.deposit_network()
-        amount = withdrawal_amount(amount, asset.token.decimals)
-        logger.info(f"Withdraw {amount:,.2f} {asset.token.symbol}")
-
-        details = await self.withdrawal_info()
-        if details.unavailable:
-            raise ApiError(f"Withdrawal blocked: {details.unavailable}")
-
-        account_index = await self._get_account_index()
-        fast = await self._fast_withdrawal_info(account_index)
-        fee_units = await self._transfer_fee(account_index, fast.to_account_index)
-        fee = Decimal(fee_units).scaleb(-asset.token.decimals)
-        available = min(
-            details.available,
-            fast.withdraw_limit,
-            fast.max_withdrawal_amount,
-        )
-        safe_amount = withdrawal_limit(details.balance, available, fee)
-        if amount > safe_amount:
-            raise ApiError(
-                f"Withdrawal exceeds safe {asset.token.symbol} amount: {safe_amount} < {amount}"
-            )
-
-        wallet_balance = await self._wallet_balance(asset)
-        amount_units = to_token_units(amount, asset.token)
-        nonce = self._next_nonce()
-        memo = bytes.fromhex(self.address[2:]) + bytes(12)
-        message = self.signer.transfer_message(
-            account_index,
-            self.api_key_index,
-            fast.to_account_index,
-            asset.asset_index,
-            PERPS_ROUTE_TYPE,
-            PERPS_ROUTE_TYPE,
-            amount_units,
-            fee_units,
-            memo,
-            nonce,
-        )
-        signature = self.account.sign_message(encode_defunct(text=message)).signature.hex()
-        tx = self.signer.sign_transfer(
-            account_index,
-            self.api_key_index,
-            fast.to_account_index,
-            asset.asset_index,
-            PERPS_ROUTE_TYPE,
-            PERPS_ROUTE_TYPE,
-            amount_units,
-            fee_units,
-            memo,
-            nonce,
-            nonce + TX_LIFETIME_MS,
-            signature,
-        )
-        tx_hash = await self._submit_fast_withdrawal(account_index, tx)
-        logger.info(f"Withdrawal submitted: {tx_hash}; waiting for wallet credit")
-
-        expected_balance = wallet_balance + amount
-        deadline = time.monotonic() + WITHDRAWAL_CREDIT_TIMEOUT_SEC
-        while time.monotonic() < deadline:
-            wallet_balance = await self._wallet_balance(asset)
-            if wallet_balance >= expected_balance:
-                logger.success(
-                    f"Withdrawal credited: {asset.token.symbol} wallet balance "
-                    f"{wallet_balance:,.2f}"
-                )
-                return tx_hash
-
-            await asyncio.sleep(WITHDRAWAL_POLL_DELAY)
-
-        raise ApiError(f"Lighter withdrawal credit timed out: {tx_hash}")
 
     async def get_min_deposit_usd(self) -> Decimal:
         return (await self.deposit_network()).min_amount

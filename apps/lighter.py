@@ -14,7 +14,7 @@ from clients.lighter import (
     LighterRobinhoodClient,
     LighterTrade,
 )
-from lib.cli import create_cli, run_app, setup_app
+from lib.cli import create_cli, run_app, select_account, setup_app
 from lib.errors import AppError
 from lib.http import ApiError
 from lib.logger import logger
@@ -457,21 +457,18 @@ async def apply_referral_code(
         raise AppError(f"Referral code not applied: {', '.join(failed)}")
 
 
-def _select_account(
+def _select_withdrawal(
     all_accs: list[LighterRobinhoodClient],
     act_accs: list[LighterRobinhoodClient],
+    cores: dict[str, LighterCoreClient],
     name: str | None,
-) -> list[LighterRobinhoodClient]:
-    if name is None:
-        return act_accs
+) -> list[LighterCoreClient]:
+    """Withdraw from Robinhood Chain, or from one account's Core twin named `<account>@core`."""
+    if name is None or not name.endswith(CORE_SUFFIX):
+        return list(select_account(all_accs, act_accs, name))
 
-    account = next((acc for acc in all_accs if acc.name == name), None)
-    if account is None:
-        raise AppError(f"Account not found: {name}")
-    if account not in act_accs:
-        raise AppError(f"Account is disabled: {name}")
-
-    return [account]
+    [account] = select_account(all_accs, act_accs, name.removesuffix(CORE_SUFFIX))
+    return [cores[account.name]]
 
 
 async def main():
@@ -520,15 +517,15 @@ async def main():
                 others = await logged_in_cores(other_cores)
                 await print_positions([*act_accs, *hedge_cores, *others])
             case "deposit":
-                accounts = _select_account(all_accs, act_accs, cli.account)
+                accounts = select_account(all_accs, act_accs, cli.account)
                 # The first deposit registers the Lighter account; login is only possible afterward.
                 await run_deposits(accounts, cfg)
             case "withdraw":
-                accounts = _select_account(all_accs, act_accs, cli.account)
+                accounts = _select_withdrawal(all_accs, act_accs, cores, cli.account)
                 ready = await ready_accounts(accounts, "withdraw")
                 await run_withdrawals(ready, cfg, withdraw_full=cli.full)
             case "useref":
-                accounts = _select_account(all_accs, act_accs, cli.account)
+                accounts = select_account(all_accs, act_accs, cli.account)
                 await apply_referral_code(accounts, cli.code, cfg.balance_transfer_delay)
     finally:
         await asyncio.gather(*(acc.close() for acc in [*all_accs, *cores.values()]))

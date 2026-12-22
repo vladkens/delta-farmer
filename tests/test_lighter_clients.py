@@ -64,9 +64,9 @@ async def test_transactions_are_bound_to_the_client_deployment(clients, monkeypa
     }
 
 
-async def test_core_does_not_expose_robinhood_money_movement(clients):
+async def test_core_does_not_expose_robinhood_deposits(clients):
     core, robinhood = clients
-    for method in ("deposit", "deposit_asset", "withdraw", "withdrawal_info"):
+    for method in ("deposit", "deposit_asset"):
         assert not hasattr(core, method)
         assert callable(getattr(robinhood, method))
 
