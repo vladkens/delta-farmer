@@ -1,5 +1,4 @@
 from decimal import Decimal
-from unittest.mock import AsyncMock
 
 import pytest
 
@@ -9,7 +8,6 @@ from apps.lighter import (
     hedge_accounts,
     hedge_pairs,
     make_core_twin,
-    registered_cores,
 )
 from clients.lighter import LighterCoreClient, LighterRobinhoodClient
 from lib.cli import select_account
@@ -160,7 +158,7 @@ async def test_close_leaves_a_disabled_accounts_core_twin_alone(wallets, hedged)
 
 
 def test_only_hedge_accounts_reach_core():
-    # close and positions require the Core twins of these accounts; login signs them in.
+    # login, close and positions touch the Core twins of these accounts only.
     settings = {"symbols": ["BTC"], "trade_duration": [60, 60], "trade_cooldown": [10, 10]}
     accounts = [{"name": name, "privkey": "secret"} for name in ("main", "ok01", "mx01")]
     pools = AppConfig.model_validate(
@@ -180,15 +178,3 @@ def test_only_hedge_accounts_reach_core():
     assert hedge_accounts(pools) == {"main"}
     assert hedge_accounts(legacy) == {"main", "ok01", "mx01"}
     assert hedge_accounts(plain) == set()
-
-
-async def test_login_reaches_only_twins_that_hold_a_core_account(wallets):
-    # A twin outside a hedge needs a login before `withdraw -a NAME@core` can reach its funds.
-    _, cores = wallets
-    cores["main"].registered = AsyncMock(return_value=True)
-    cores["alt"].registered = AsyncMock(side_effect=RuntimeError("timeout"))
-
-    assert await registered_cores(list(cores.values())) == [cores["main"]]
-
-    cores["main"].registered = AsyncMock(return_value=False)
-    assert await registered_cores([cores["main"]]) == []
