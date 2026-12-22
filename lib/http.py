@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 
+import certifi
 from curl_cffi.requests import AsyncSession, Response, errors
 from curl_cffi.requests.session import HttpMethod
 
@@ -70,6 +71,7 @@ class AsyncHttp:
         self._cookies_hash = None
         self.session = AsyncSession(
             impersonate="chrome",
+            verify=certifi.where(),  # type: ignore # macOS /etc/ssl/cert.pem lacks the Robinhood RPC root
             headers=headers,
             proxy=parse_proxy(proxy),
             timeout=(10, 60),  # (connect, read)
