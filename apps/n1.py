@@ -7,15 +7,22 @@ from decimal import Decimal
 from typing import TypeVar
 
 from clients.n1 import N1Client, N1Point
-from lib.cli import create_cli, noop_command, run_app, setup_app
+from lib.cli import create_cli, noop_command, run_app, select_account, setup_app
 from lib.store import DataStore
 from lib.table import AutoTable, Column, PeriodRow, render_stats
 from lib.utils import gather_accs, parse_filter, short_addr, to_period_day
-from strategy import AppConfig
+from strategy import load_config
+from strategy.deposit import DepositConfig
 from strategy.runner import close_all, print_positions, run_strategy
+from strategy.withdrawal import run_withdrawals
 
 T = TypeVar("T")
 DD = defaultdict[str, defaultdict[str, T]]
+
+
+class N1Config(DepositConfig):
+    pass
+
 
 # MARK: Storages
 
@@ -151,7 +158,7 @@ async def print_stats(accs: list[N1Client], period="week", filter_period="all", 
 
 async def main():
     cli = await create_cli("n1", "configs/n1.toml", ["privkey"])
-    cfg = AppConfig.load(cli.config)
+    cfg = load_config(N1Config, cli.config)
 
     all_accs, act_accs = await setup_app(cli, cfg, N1Client.from_config)
 
@@ -166,8 +173,11 @@ async def main():
             await close_all(act_accs)
         case "trade":
             await run_strategy(cfg, act_accs, cli.pool, cycles=cli.cycles)
-        case "deposit" | "withdraw":
+        case "deposit":
             noop_command("N1", cli.command)
+        case "withdraw":
+            accounts = select_account(all_accs, act_accs, cli.account)
+            await run_withdrawals(accounts, cfg, withdraw_full=cli.full, quantity=cli.quantity)
 
 
 if __name__ == "__main__":

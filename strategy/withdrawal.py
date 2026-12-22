@@ -52,6 +52,7 @@ class WithdrawalInfo:
     # charged on top and the wallet receives the full amount.
     fee_included: bool = False
     min_amount: Decimal = Decimal(0)
+    note: str | None = None
 
 
 class WithdrawalStatus(NamedTuple):
@@ -198,6 +199,8 @@ async def run_withdrawals[T: WithdrawalClient](
     fee = f"${asset.fee:,.2f}" + (" from amount" if asset.fee_included else "")
 
     print(f"Network: {network}, token: {asset.token.symbol}")
+    if asset.note:
+        print(asset.note)
     if quantity is not None:
         print(f"Withdrawal: ${quantity:,.2f} per account, minimum: ${minimum:,.2f}, fee: {fee}")
     elif withdraw_full:
