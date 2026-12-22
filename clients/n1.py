@@ -2,11 +2,15 @@
 # Copyright (c) vladkens | MIT License | Built by humans, blamed on AI
 import asyncio
 import base64
+import dataclasses
+import hashlib
 import json
 import time
+import uuid
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal
+from decimal import ROUND_FLOOR, Decimal
 from typing import Self
+from urllib.parse import parse_qsl, urlencode, urlsplit
 
 import base58
 from cryptography.hazmat.primitives.asymmetric.ec import (
@@ -20,6 +24,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
 from cryptography.hazmat.primitives.hashes import SHA256
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+from curl_cffi.requests import errors
 from eth_account import Account
 from eth_account.messages import encode_defunct
 from eth_account.signers.local import LocalAccount
@@ -27,10 +32,12 @@ from pydantic import BaseModel
 
 from lib import utils
 from lib.decorators import bind_log_context, locked, ttl_cache
+from lib.evm import ARBITRUM, to_token_units
 from lib.http import ApiError, AsyncHttp, HttpMethod, NotFoundError
 from lib.logger import logger
 from lib.models import AccountConfig
 from strategy import Order, OrderBook, OrderStatus, Position, ProfileInfo, Side, TradingClient
+from strategy.withdrawal import WithdrawalInfo, withdrawal_amount, withdrawal_limit
 
 # Nord protobuf schema — action types, field numbers, error codes, FillMode enum:
 # https://zo-mainnet.n1.xyz/schema.proto
@@ -41,6 +48,19 @@ N1_API = "https://api.n1.xyz"
 N1_APP = "https://app.n1.xyz"
 TURNKEY_API = "https://api.turnkey.com"
 TURNKEY_ORG_ID = "497f60f3-57cd-4aec-af39-7415c2fafaab"
+UNIFOLD_API = "https://api.unifold.io"
+UNIFOLD_KEY = "pk_live_3EftCjeb37bAKK77lnKp5TWJdZ4"  # publishable, from the web app config
+# Withdrawals go through the web app's Unifold route: Nord pays USDC to a Unifold intent
+# address on Solana, and Unifold delivers USDC to the account's EVM address.
+WITHDRAWAL_NETWORK = ARBITRUM
+WITHDRAWAL_TOKEN = ARBITRUM.stables["USDC"]
+WITHDRAWAL_MIN = Decimal(5)  # web app minimums, in USDC
+WITHDRAWAL_MIN_RECEIVED = Decimal(3)
+# Nord settles withdrawals to Solana within an hour; Unifold then needs about a minute.
+WITHDRAWAL_TIMEOUT_SEC = 2 * 60 * 60
+WITHDRAWAL_POLL_DELAY = 30
+WITHDRAWAL_FAILED = ("cancelled", "needs_review", "submission_uncertain")
+REQUEST_ERRORS = (ApiError, errors.CurlError, errors.RequestsError)
 _POINTS_GENESIS = datetime(2026, 2, 3, tzinfo=UTC)  # week 1 start (Tuesday)
 
 # MARK: Protobuf codec (minimal, hand-rolled for Nord actions)
@@ -116,8 +136,27 @@ def _read_receipt(data: bytes) -> dict:
         result["place_result"] = _parse_place_result(f[34][0])
     if 35 in f:  # CancelOrderResult
         result["cancelled"] = True
+    if 39 in f:  # WithdrawResult: amount is net of fee, field 6 holds the destination
+        wf = _parse_fields(f[39][0])
+        result["withdraw"] = {
+            "amount": wf.get(2, [0])[0],
+            "balance": wf.get(3, [0])[0],
+            "account_id": wf.get(4, [None])[0],
+            "fee": wf.get(5, [0])[0],
+        }
 
     return result
+
+
+def _withdraw_action(
+    ts: int, token_id: int, units: int, dest: bytes, user: bytes, symbol: str, decimals: int
+) -> bytes:
+    """Action with Withdraw (field 10), HEX framing, as the web app sends it."""
+    # Withdraw: token_id=1, amount=3, dest_pubkey=4, user_pubkey=6, token_display=7
+    display = _fb(1, symbol.encode()) + _fv(2, decimals)
+    inner = (_fv(1, token_id) if token_id else b"") + _fv(3, units)
+    inner += _fb(4, dest) + _fb(6, user) + _fb(7, display)
+    return _fv(1, ts) + _fb(10, inner)
 
 
 def _parse_place_result(data: bytes) -> dict:
@@ -144,6 +183,15 @@ def _parse_place_result(data: bytes) -> dict:
 # MARK: Turnkey
 
 
+def _session_proof(method: str, path: str, body: str, ts: str, nonce: str) -> str:
+    """Text the session key signs for X-N1-Session-Stamp, as the web app builds it."""
+    url = urlsplit(path)
+    query = urlencode(sorted(parse_qsl(url.query, keep_blank_values=True)))
+    path = url.path + (f"?{query}" if query else "")
+    digest = hashlib.sha256(body.encode()).hexdigest()
+    return "\n".join(["N1-SESSION-STAMP-V1", method.upper(), path, digest, ts, nonce])
+
+
 class N1Turnkey:
     def __init__(self, privkey: str, proxy: str | None = None):
         raw = bytes.fromhex(privkey.removeprefix("0x").zfill(64))
@@ -160,6 +208,8 @@ class N1Turnkey:
             .hex()
         )
         self._sub_org_id: str | None = None
+        self._session_token: str | None = None
+        self.user_id: str | None = None
 
         headers = {"Referer": f"{N1_APP}/", "Origin": N1_APP}
         self._n1_api = AsyncHttp(baseurl=N1_API, headers=headers, proxy=proxy)
@@ -266,6 +316,8 @@ class N1Turnkey:
         session_token = rep_data["session"]["sessionToken"]
         user = rep_data.get("identifyData", {}).get("user", {})
         self._sub_org_id = user.get("turnkeySuborgId") or self._jwt_org_id(session_token)
+        self._session_token = session_token
+        self.user_id = user.get("id")
 
         res = await self._call(
             "/public/v1/query/list_wallet_accounts",
@@ -279,6 +331,24 @@ class N1Turnkey:
             if acc.get("curve") == "CURVE_ED25519":
                 return acc["address"]
         raise ApiError("Turnkey Ed25519 wallet not found")
+
+    def session_headers(self, method: str, path: str, body: str) -> dict[str, str]:
+        """Authorization and session proof for an authed api.n1.xyz request."""
+        assert self._session_token is not None
+        ts, nonce = str(int(time.time() * 1000)), str(uuid.uuid4())
+        msg = _session_proof(method, path, body, ts, nonce).encode()
+        stamp = {
+            "publicKey": self._ephem_pubkey_hex,
+            "scheme": "SIGNATURE_SCHEME_TK_API_P256",
+            "signature": self._ephem_key.sign(msg, ECDSA(SHA256())).hex(),
+        }
+        stamp = base64.urlsafe_b64encode(json.dumps(stamp, separators=(",", ":")).encode())
+        return {
+            "Authorization": f"Bearer {self._session_token}",
+            "X-N1-Session-Stamp": stamp.decode().rstrip("="),
+            "X-N1-Session-Timestamp": ts,
+            "X-N1-Session-Nonce": nonce,
+        }
 
     async def sign_payload(self, payload_hex: str) -> bytes:
         """Sign Nord action payload (hex string) via Turnkey managed Ed25519 key."""
@@ -299,6 +369,97 @@ class N1Turnkey:
         )
         r = res["activity"]["result"]["signRawPayloadResult"]
         return bytes.fromhex(r["r"]) + bytes.fromhex(r["s"])
+
+
+# MARK: Withdrawal route
+
+
+@dataclasses.dataclass(frozen=True)
+class UnifoldTerms:
+    min_received: Decimal
+    slippage_pct: Decimal
+
+
+def _transferable(margins: dict | None, cash: Decimal) -> Decimal:
+    """Withdrawable USDC as the web app derives it from Nord margins."""
+    if not margins:
+        return Decimal(0)
+    omf, imf, cmf, pn = (Decimal(str(margins[x])) for x in ("omf", "imf", "cmf", "pn"))
+    room = min(omf - cmf, cash - cmf / Decimal("0.999"), omf - imf, omf - pn / 10)
+    room -= Decimal("0.0001")
+    return max(room, Decimal(0)).quantize(Decimal("0.000001"), rounding=ROUND_FLOOR)
+
+
+def _unifold_terms(destinations: dict, deposits: dict) -> UnifoldTerms:
+    def chain(data: dict) -> dict | None:
+        chains = [
+            c
+            for t in data.get("data", [])
+            if t.get("symbol") == WITHDRAWAL_TOKEN.symbol
+            for c in t.get("chains", [])
+            if c.get("chain_type") == "ethereum"
+            and str(c.get("chain_id")) == str(WITHDRAWAL_NETWORK.chain_id)
+        ]
+        return utils.first(chains)
+
+    dst, dep = chain(destinations), chain(deposits)
+    for item in (dst, dep):
+        if (
+            item is None
+            or item.get("token_address", "").lower() != WITHDRAWAL_TOKEN.address.lower()
+            or int(item.get("decimals", -1)) != WITHDRAWAL_TOKEN.decimals
+        ):
+            raise ApiError("Unifold lists no N1 route to Arbitrum USDC")
+
+    assert dep is not None
+    minimum = Decimal(str(dep.get("minimum_deposit_amount_usd") or 0))
+    slippage = Decimal(str(dep.get("max_slippage_percent") or 0))
+    return UnifoldTerms(max(WITHDRAWAL_MIN_RECEIVED, minimum), slippage)
+
+
+def _unifold_destination(recipient: str) -> dict:
+    return {
+        "destination_chain_type": "ethereum",
+        "destination_chain_id": str(WITHDRAWAL_NETWORK.chain_id),
+        "destination_token_address": WITHDRAWAL_TOKEN.address.lower(),
+        "recipient_address": recipient,
+    }
+
+
+def _intent_wallet(rep: dict, recipient: str) -> dict:
+    """The N1 intent wallet from Unifold deposit_addresses, checked against the request."""
+    items = rep.get("data", [])
+    wallet = utils.first([x for x in items if x.get("address_type") == "n1"])
+    wallet = wallet or utils.first(items)
+    want = {k: v.lower() for k, v in _unifold_destination(recipient).items()}
+    if (
+        wallet is None
+        or not wallet.get("id")
+        or not wallet.get("address")
+        or wallet.get("action_type") != "withdraw"
+        or any(str(wallet.get(k, "")).lower() != v for k, v in want.items())
+    ):
+        raise ApiError("Unifold returned an unexpected withdrawal wallet")
+    return wallet
+
+
+def _unifold_withdrawal(
+    request_id: str, account_id: int, sender: str, wallet: dict, recipient: str, units: int
+) -> dict:
+    """Body of POST /v1/app/unifold-withdrawals."""
+    return {
+        "requestId": request_id,
+        "sourceAccountId": account_id,
+        "sourceWalletAddress": sender,
+        "depositWalletId": wallet["id"],
+        "withdrawalIntentAddress": wallet["address"],
+        "finalRecipientAddress": recipient,
+        "destinationChainType": "ethereum",
+        "destinationChainId": str(WITHDRAWAL_NETWORK.chain_id),
+        "destinationTokenAddress": WITHDRAWAL_TOKEN.address.lower(),
+        "destinationTokenSymbol": WITHDRAWAL_TOKEN.symbol,
+        "grossAmountBaseUnit": str(units),
+    }
 
 
 # MARK: Client
@@ -371,18 +532,24 @@ class N1Client:
     async def _get_server_ts(self) -> int:
         return int(await self._call("GET", "/timestamp"))
 
+    async def _nord_account(self) -> int | None:
+        solana_addr = await self._turnkey.login()
+        try:
+            data = await self._call("GET", f"/user/{solana_addr}")
+        except NotFoundError:
+            return None
+        return utils.first(data.get("accountIds") or [])
+
     async def _login(self) -> None:
         solana_addr = await self._turnkey.login()
         # logger.info(f"Turnkey Solana address: {solana_addr}")
 
-        data = await self._call("GET", f"/user/{solana_addr}")
-        if not data.get("accountIds"):
+        self._account_id = await self._nord_account()
+        if self._account_id is None:
             addr = utils.short_addr(solana_addr)
             raise ApiError(
                 f"Nord account not found for {addr} — connect wallet on app.n1.xyz first"
             )
-        account_ids = data["accountIds"]
-        self._account_id = account_ids[0]
 
         ts = await self._get_server_ts()
         user_pubkey = base58.b58decode(solana_addr)
@@ -407,13 +574,14 @@ class N1Client:
         assert self._session_id is not None and self._account_id is not None
         return self._session_id, self._account_id
 
-    async def _submit_raw(self, action: bytes, sig: bytes) -> dict:
+    async def _submit_raw(self, action: bytes, sig: bytes, *, retry: bool = True) -> dict:
         raw = _vi(len(action)) + action
         rep = await self.http.request(
             "POST",
             "/action",
             data=raw + sig,
             headers={"Content-Type": "application/octet-stream"},
+            retry=retry,
         )
         if not rep.ok:
             raise ApiError("Nord /action failed", rep)
@@ -781,6 +949,214 @@ class N1Client:
             if await self.cancel_order(dummy):
                 count += 1
         return count
+
+    # MARK: Withdrawals
+
+    async def _app(self, method: HttpMethod, path: str, body: dict | None = None) -> dict:
+        """Authed api.n1.xyz call; the session proof signs this exact path and body."""
+        await self._turnkey.login()
+        data = "" if body is None else json.dumps(body, separators=(",", ":"))
+        headers = self._turnkey.session_headers(method, path, data)
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+        rep = await self._n1.request(
+            method, path, data=data or None, headers=headers, retry=method == "GET"
+        )
+        if not rep.ok or not rep.json().get("success"):
+            raise ApiError(f"N1 {method} {path.split('?')[0]} failed", rep)
+        return rep.json()["data"]
+
+    async def _unifold(self, method: HttpMethod, path: str, body: dict | None = None) -> dict:
+        rep = await self._n1.request(
+            method,
+            f"{UNIFOLD_API}{path}",
+            json=body,
+            headers={"x-publishable-key": UNIFOLD_KEY},
+            retry=method == "GET",
+        )
+        if not rep.ok:
+            raise ApiError(f"Unifold {path.split('?')[0]} failed", rep)
+        return rep.json()
+
+    @ttl_cache(3600)
+    async def _unifold_terms(self) -> UnifoldTerms:
+        destinations, deposits = await asyncio.gather(
+            self._unifold(
+                "GET",
+                "/v1/public/tokens/supported_destination_tokens"
+                "?action_type=withdraw&source_chain_type=n1",
+            ),
+            self._unifold("GET", "/v1/public/tokens/supported_deposit_tokens?action_type=withdraw"),
+        )
+        return _unifold_terms(destinations, deposits)
+
+    async def _usdc(self) -> dict:
+        token = utils.first([x for x in (await self._meta())["tokens"] if x["symbol"] == "USDC"])
+        if token is None or token["decimals"] != WITHDRAWAL_TOKEN.decimals:
+            raise ApiError("Unexpected Nord USDC token")
+        return token
+
+    async def withdrawal_info(self) -> WithdrawalInfo:
+        terms = await self._unifold_terms()
+        info = WithdrawalInfo(
+            "N1",
+            WITHDRAWAL_NETWORK,
+            WITHDRAWAL_TOKEN,
+            Decimal(0),
+            Decimal(0),
+            fee_included=True,
+            note=f"Unifold delivers USDC with up to {terms.slippage_pct}% slippage",
+        )
+        acc_id = await self._nord_account()
+        if acc_id is None:
+            return dataclasses.replace(info, unavailable="not registered")
+
+        account, availability = await asyncio.gather(
+            self._call("GET", f"/account/{acc_id}"),
+            self._app("GET", f"/v1/app/unifold-withdrawals/availability?sourceAccountId={acc_id}"),
+        )
+        balance = sum(
+            (
+                Decimal(str(x["amount"]))
+                for x in account.get("balances", [])
+                if x["token"] == "USDC"
+            ),
+            Decimal(0),
+        )
+        positions = [
+            x for x in account.get("positions", []) if (x.get("perp") or {}).get("baseSize")
+        ]
+        orders = account.get("orders", [])
+        blocker = None
+        if positions and orders:
+            blocker = "open positions and orders"
+        elif positions:
+            blocker = "open positions"
+        elif orders:
+            blocker = "open orders"
+        fee = Decimal(availability.get("feeReserveBaseUnit") or 0).scaleb(
+            -WITHDRAWAL_TOKEN.decimals
+        )
+        if not availability.get("available") or not availability.get("feeReserveBaseUnit"):
+            blocker = f"Unifold {availability.get('unavailableReason') or 'unavailable'}"
+
+        return dataclasses.replace(
+            info,
+            balance=balance,
+            available=_transferable(account.get("margins"), balance),
+            unavailable=blocker,
+            fee=fee,
+            min_amount=max(WITHDRAWAL_MIN, terms.min_received + fee),
+        )
+
+    async def _wait_for_unifold(self, withdrawal_id: str) -> str | None:
+        deadline = time.monotonic() + WITHDRAWAL_TIMEOUT_SEC
+        while time.monotonic() < deadline:
+            try:
+                data = await self._app("GET", "/v1/app/unifold-withdrawals")
+            except REQUEST_ERRORS as e:
+                logger.warning(f"N1 withdrawal {withdrawal_id} status unavailable: {e}")
+                data = {"withdrawals": []}
+            item = utils.first([x for x in data["withdrawals"] if x["id"] == withdrawal_id])
+            status = item["status"] if item else "unknown"
+            if item and status == "completed":
+                return item["destinationTransactionHash"]
+            if status in WITHDRAWAL_FAILED:
+                raise ApiError(f"N1 withdrawal {withdrawal_id} is {status}")
+
+            await asyncio.sleep(WITHDRAWAL_POLL_DELAY)
+
+        raise ApiError(f"N1 withdrawal {withdrawal_id} not delivered in time")
+
+    async def withdraw(self, amount: Decimal) -> str:
+        info = await self.withdrawal_info()
+        symbol = info.token.symbol
+        amount = withdrawal_amount(amount, info.token.decimals)
+        logger.info(f"Withdraw {amount:,.2f} {symbol}")
+        if info.unavailable:
+            raise ApiError(f"Withdrawal blocked: {info.unavailable}")
+        safe_amount = withdrawal_limit(info.balance, info.available, fee_included=True)
+        if amount > safe_amount:
+            raise ApiError(f"Withdrawal exceeds safe {symbol} amount: {safe_amount} < {amount}")
+        if amount < info.min_amount:
+            raise ApiError(f"Withdrawal must be at least {info.min_amount} {symbol}")
+
+        solana_addr, acc_id, token = await asyncio.gather(
+            self._turnkey.login(), self._nord_account(), self._usdc()
+        )
+        assert acc_id is not None and self._turnkey.user_id is not None
+        units = to_token_units(amount, WITHDRAWAL_TOKEN)
+        rep = await self._unifold(
+            "POST",
+            "/v1/public/deposit_addresses",
+            {
+                "external_user_id": self._turnkey.user_id,
+                **_unifold_destination(self.address),
+                "action_type": "withdraw",
+                "source_chain_type": "n1",
+                "client_metadata": {},
+            },
+        )
+        wallet = _intent_wallet(rep, self.address)
+        request = _unifold_withdrawal(
+            str(uuid.uuid4()), acc_id, solana_addr, wallet, self.address, units
+        )
+        data = await self._app("POST", "/v1/app/unifold-withdrawals", request)
+        withdrawal_id = data["withdrawal"]["id"]
+        path = f"/v1/app/unifold-withdrawals/{withdrawal_id}"
+
+        async def cancel() -> None:
+            try:
+                await self._app("POST", f"{path}/cancel", {})
+            except REQUEST_ERRORS as e:
+                logger.warning(f"Cancel N1 withdrawal {withdrawal_id} failed: {e}")
+
+        try:
+            if data["verifiedWithdrawalIntentAddress"] != wallet["address"]:
+                raise ApiError(f"N1 changed the withdrawal route: {withdrawal_id}")
+            if data["withdrawal"]["status"] != "prepared" or data["withdrawal"]["nordActionId"]:
+                raise ApiError(f"N1 withdrawal {withdrawal_id} already started")
+            action = _withdraw_action(
+                await self._get_server_ts(),
+                token["tokenId"],
+                units,
+                base58.b58decode(wallet["address"]),
+                base58.b58decode(solana_addr),
+                token["symbol"],
+                token["decimals"],
+            )
+            sig = await self._turnkey.sign_payload((_vi(len(action)) + action).hex())
+            await self._app("POST", f"{path}/start-submission", {})
+        except Exception:
+            await cancel()
+            raise
+
+        try:
+            receipt = await self._submit_raw(action, sig, retry=False)
+        except REQUEST_ERRORS as e:
+            raise ApiError(f"Nord Withdraw for {withdrawal_id} in unknown state: {e}") from e
+        if "error" in receipt:
+            await cancel()
+            raise ApiError(f"Nord Withdraw for {withdrawal_id} failed: {receipt}")
+        if "withdraw" not in receipt:
+            raise ApiError(f"Nord Withdraw for {withdrawal_id} in unknown state: {receipt}")
+
+        action_id, result = receipt["action_id"], receipt["withdraw"]
+        try:
+            await self._app("POST", f"{path}/nord-action", {"nordActionId": str(action_id)})
+        except REQUEST_ERRORS as e:
+            logger.warning(f"Attach Nord action {action_id} to {withdrawal_id} failed: {e}")
+
+        net = Decimal(result["amount"]).scaleb(-token["decimals"])
+        fee = Decimal(result["fee"]).scaleb(-token["decimals"])
+        logger.info(
+            f"Withdrawal submitted: {withdrawal_id}, action {action_id}, fee {fee:,.2f} {symbol}, "
+            f"{net:,.2f} {symbol} to Unifold; waiting for delivery"
+        )
+        tx_hash = await self._wait_for_unifold(withdrawal_id)
+        delivered = WITHDRAWAL_NETWORK.tx_url(tx_hash) if tx_hash else withdrawal_id
+        logger.success(f"Withdrawal delivered: {delivered}")
+        return withdrawal_id
 
     # MARK: Profile
 

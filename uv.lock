@@ -293,6 +293,7 @@ version = "0.12.1"
 source = { editable = "." }
 dependencies = [
     { name = "base58" },
+    { name = "certifi" },
     { name = "cryptography" },
     { name = "curl-cffi" },
     { name = "eth-account" },
@@ -321,6 +322,7 @@ test = [
 [package.metadata]
 requires-dist = [
     { name = "base58", specifier = ">=2.1.1" },
+    { name = "certifi", specifier = ">=2026.10.19" },
     { name = "cryptography", specifier = ">=44.0.0" },
     { name = "curl-cffi", specifier = ">=0.14.0" },
     { name = "eth-account", specifier = ">=0.13.7" },

@@ -3,6 +3,7 @@
 import asyncio
 import json
 import time
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Literal, Self, cast
@@ -13,14 +14,20 @@ from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 from lib import utils
 from lib.decorators import bind_log_context, retry, ttl_cache
 from lib.http import ApiError, AsyncHttp, HttpMethod
+from lib.logger import logger
 from lib.models import AccountConfig
 from strategy import Order, OrderBook, OrderStatus, Position, ProfileInfo, Side, TradingClient
+from strategy.withdrawal import WithdrawalInfo, withdrawal_amount, withdrawal_limit
 
 API_URL = "https://api.pacifica.fi/api/v1"
 APP_URL = "https://app.pacifica.fi"
 _POINTS_GENESIS = datetime(2025, 9, 4, tzinfo=UTC)
 
 DEFAULT_SLIPPAGE = Decimal("0.5")
+SOLSCAN_URL = "https://solscan.io"
+# Withdrawals settle in batches with no published schedule.
+WITHDRAWAL_TIMEOUT_SEC = 60 * 60
+WITHDRAWAL_POLL_DELAY = 10
 
 
 # https://pacifica.gitbook.io/closed-alpha/api-documentation/api/rest-api/orders/get-order-history
@@ -41,6 +48,50 @@ class PacificaAccount(BaseModel):
     orders_count: int
     stop_orders_count: int
     total_margin_used: Decimal
+
+
+class PacificaWithdrawalAccount(BaseModel):
+    balance: Decimal
+    available_to_withdraw: Decimal
+    daily_withdraw_amount_usd: Decimal
+    effective_daily_withdraw_limit_usd: Decimal
+    positions_count: int
+    orders_count: int
+
+
+class PacificaBridgeAsset(BaseModel):
+    symbol: str
+    withdrawal_fee: Decimal = Field(ge=0, allow_inf_nan=False)
+    mint: str | None
+    decimals: int
+
+
+class PacificaWithdrawalResult(BaseModel):
+    batch_nonce: int
+    requested_amount: Decimal
+    fee_amount: Decimal
+
+
+class PacificaWithdrawal(BaseModel):
+    batch_nonce: int
+    amount: Decimal
+    transaction_id: str | None = None
+
+
+@dataclass(frozen=True)
+class SolanaNetwork:
+    name: str = "solana"
+    chain_id: int | None = None
+
+
+@dataclass(frozen=True)
+class SolanaToken:
+    symbol: str
+    mint: str
+    decimals: int
+
+
+SOLANA = SolanaNetwork()
 
 
 class OrderBookItem(BaseModel):
@@ -101,6 +152,16 @@ class PacificaPoint(BaseModel):
     model_config = ConfigDict(validate_by_name=True, validate_by_alias=True)
     start_window: datetime = Field(..., alias="timestamp")
     total_points: Decimal = Field(..., alias="total_points")
+
+
+def _withdrawal_blocker(account: PacificaWithdrawalAccount) -> str | None:
+    if account.positions_count and account.orders_count:
+        return "open positions and orders"
+    if account.positions_count:
+        return "open positions"
+    if account.orders_count:
+        return "open orders"
+    return None
 
 
 # MARK: Client
@@ -356,6 +417,89 @@ class PacificaClient:
         msg = self._sign("cancel_all_orders", dat)
         res = await self._call("POST", "/orders/cancel_all", json=msg)
         return cast(int, res["data"]["cancelled_count"])
+
+    # MARK: Withdrawals
+
+    @ttl_cache(3600)
+    async def _withdrawal_asset(self) -> PacificaBridgeAsset:
+        res = await self._call("GET", "/spot_assets/bridge/parameters/USDC")
+        asset = PacificaBridgeAsset.model_validate(res["data"])
+        if asset.symbol != "USDC" or not asset.mint:
+            raise ApiError("Unexpected Pacifica USDC bridge metadata")
+        return asset
+
+    async def withdrawal_info(self) -> WithdrawalInfo:
+        asset = await self._withdrawal_asset()
+        assert asset.mint is not None
+        token = SolanaToken(asset.symbol, asset.mint, asset.decimals)
+        try:
+            res = await self._call("GET", f"/account?account={self.address}")
+        except ApiError as e:
+            if "account not found" not in str(e).lower():
+                raise
+            return WithdrawalInfo(
+                "Pacifica",
+                SOLANA,
+                token,
+                Decimal(0),
+                Decimal(0),
+                unavailable="not registered",
+                fee=asset.withdrawal_fee,
+                fee_included=True,
+            )
+
+        account = PacificaWithdrawalAccount.model_validate(res["data"])
+        daily_room = account.effective_daily_withdraw_limit_usd - account.daily_withdraw_amount_usd
+        return WithdrawalInfo(
+            "Pacifica",
+            SOLANA,
+            token,
+            account.balance,
+            min(account.available_to_withdraw, daily_room),
+            unavailable=_withdrawal_blocker(account),
+            fee=asset.withdrawal_fee,
+            fee_included=True,
+        )
+
+    async def _wait_for_withdrawal(self, batch_nonce: int) -> str:
+        deadline = time.monotonic() + WITHDRAWAL_TIMEOUT_SEC
+        while time.monotonic() < deadline:
+            res = await self._call(
+                "GET", "/account/withdraw/history", params={"account": self.address, "limit": 20}
+            )
+            items = [PacificaWithdrawal.model_validate(x) for x in res["data"]]
+            item = utils.first([x for x in items if x.batch_nonce == batch_nonce])
+            if item and item.transaction_id:
+                return item.transaction_id
+
+            await asyncio.sleep(WITHDRAWAL_POLL_DELAY)
+
+        raise ApiError(f"Pacifica withdrawal batch {batch_nonce} not sent in time")
+
+    async def withdraw(self, amount: Decimal) -> str:
+        info = await self.withdrawal_info()
+        symbol = info.token.symbol
+        amount = withdrawal_amount(amount, info.token.decimals)
+        logger.info(f"Withdraw {amount:,.2f} {symbol}")
+        if info.unavailable:
+            raise ApiError(f"Withdrawal blocked: {info.unavailable}")
+        safe_amount = withdrawal_limit(info.balance, info.available, fee_included=True)
+        if amount > safe_amount:
+            raise ApiError(f"Withdrawal exceeds safe {symbol} amount: {safe_amount} < {amount}")
+        if amount <= info.fee:
+            raise ApiError(f"Withdrawal must exceed the {info.fee} {symbol} fee")
+
+        # A Solana account omits destination_chain and is paid to its own address on Solana.
+        msg = self._sign("withdraw", {"amount": format(amount, "f")})
+        res = await self._call("POST", "/account/withdraw", json=msg, retry=False)
+        result = PacificaWithdrawalResult.model_validate(res["data"])
+        logger.info(
+            f"Withdrawal requested: batch {result.batch_nonce}, fee {result.fee_amount:,.2f} "
+            f"{symbol}; waiting for the transaction"
+        )
+        tx_id = await self._wait_for_withdrawal(result.batch_nonce)
+        logger.success(f"Withdrawal sent: {SOLSCAN_URL}/tx/{tx_id}")
+        return tx_id
 
     # MARK: Stats
 

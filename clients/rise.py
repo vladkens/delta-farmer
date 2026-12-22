@@ -3,6 +3,8 @@
 import asyncio
 import base64
 import time
+import uuid
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any, Self
@@ -16,7 +18,9 @@ from pydantic import AliasChoices, BaseModel, ConfigDict, Field, model_validator
 
 from lib import utils
 from lib.decorators import bind_log_context, locked, retry, ttl_cache
+from lib.evm import ARBITRUM, EvmNetwork, EvmToken, to_token_units
 from lib.http import ApiError, AsyncHttp, HttpMethod
+from lib.logger import logger
 from lib.models import AccountConfig, OptionalDec
 from strategy import (
     Order,
@@ -28,6 +32,7 @@ from strategy import (
     TradingClient,
     opposite_side,
 )
+from strategy.withdrawal import WithdrawalInfo, withdrawal_amount, withdrawal_limit
 
 API_URL = "https://api.rise.trade"
 APP_URL = "https://www.rise.trade"
@@ -35,6 +40,16 @@ RPC_URL = "https://rpc.risechain.com"
 LOGIN_MESSAGE = "Please sign in with your wallet to access RISEx."
 DEFAULT_MIN_TRADE_USD = Decimal(10)
 _POINTS_GENESIS = datetime(2026, 7, 20, tzinfo=UTC)
+BRIDGE_API_URL = "https://api.bridge.risechain.com"
+# Withdrawals bridge USDC.e on RISE to native USDC on Arbitrum through LayerZero; the relayer
+# behind the web app's /api/bridge route sends the transaction, so no gas is needed on RISE.
+WITHDRAWAL_NETWORK = ARBITRUM
+WITHDRAWAL_TOKEN = ARBITRUM.stables["USDC"]
+WITHDRAWAL_PERMIT_TTL_SEC = 3600
+WITHDRAWAL_TIMEOUT_SEC = 30 * 60
+WITHDRAWAL_POLL_DELAY = 10
+# The collateral manager's eip712Domain() fields bitmap: name, version, chainId, verifyingContract.
+EIP712_DOMAIN_FIELDS = 0x0F
 _OFF_LABEL = "OFF Season 0"
 
 _REGISTER_SIGNER = [
@@ -63,6 +78,151 @@ _LOGIN = [
     {"name": "nonce", "type": "uint256"},
     {"name": "deadline", "type": "uint32"},
 ]
+# Bridge withdrawal permit, as the web app signs it with the account key.
+_WITHDRAWAL_TYPES = {
+    "TokenPermissions": [
+        {"name": "token", "type": "address"},
+        {"name": "amount", "type": "uint256"},
+    ],
+    "PermitWitnessTransferFrom": [
+        {"name": "permitted", "type": "TokenPermissions"},
+        {"name": "spender", "type": "address"},
+        {"name": "nonce", "type": "uint256"},
+        {"name": "deadline", "type": "uint256"},
+        {"name": "witness", "type": "WithdrawalWitness"},
+    ],
+    "WithdrawalWitness": [
+        {"name": "dstAddress", "type": "address"},
+        {"name": "dstEid", "type": "uint32"},
+        {"name": "feeAmount", "type": "uint256"},
+        {"name": "netAmount", "type": "uint256"},
+        {"name": "srcAddress", "type": "address"},
+        {"name": "verifier", "type": "address"},
+    ],
+}
+_EIP712_DOMAIN = [
+    {"name": "name", "type": "string"},
+    {"name": "version", "type": "string"},
+    {"name": "chainId", "type": "uint256"},
+    {"name": "verifyingContract", "type": "address"},
+]
+
+
+def _selector(signature: str) -> str:
+    return "0x" + keccak(signature.encode())[:4].hex()
+
+
+@dataclass(frozen=True)
+class RiseWithdrawalRoute:
+    src_eid: int
+    dst_eid: int
+    router: str
+    token: EvmToken
+    network: EvmNetwork
+    dst_token: EvmToken
+
+
+@dataclass(frozen=True)
+class RiseWithdrawalPermit:
+    """One signed bridge withdrawal: `amount` leaves the account, `amount - fee` arrives."""
+
+    route: RiseWithdrawalRoute
+    verifier: str
+    owner: str
+    receiver: str
+    amount: int
+    fee: int
+    nonce: int
+    deadline: int
+
+    def typed_data(self, domain: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "types": {"EIP712Domain": _EIP712_DOMAIN, **_WITHDRAWAL_TYPES},
+            "domain": domain,
+            "primaryType": "PermitWitnessTransferFrom",
+            "message": {
+                "permitted": {"token": self.route.token.address, "amount": self.amount},
+                "spender": self.route.router,
+                "nonce": self.nonce,
+                "deadline": self.deadline,
+                "witness": {
+                    "dstAddress": self.receiver,
+                    "dstEid": self.route.dst_eid,
+                    "feeAmount": self.fee,
+                    "netAmount": self.amount - self.fee,
+                    "srcAddress": self.owner,
+                    "verifier": self.verifier,
+                },
+            },
+        }
+
+    def request(self, signature: str, request_id: str) -> dict[str, Any]:
+        return {
+            "srcEid": self.route.src_eid,
+            "dstEid": self.route.dst_eid,
+            "token": self.route.token.address,
+            "sender": self.owner,
+            "receiver": self.receiver,
+            "amount": str(self.amount),
+            "dappId": 0,
+            "clientRequestId": request_id,
+            "permit": {
+                "type": 2,
+                "target": self.verifier,
+                "deadline": str(self.deadline),
+                "nonce": str(self.nonce),
+                "signature": signature,
+            },
+        }
+
+
+def _withdrawal_route(bridge: dict[str, Any], chain_id: int, rise_usdc: str) -> RiseWithdrawalRoute:
+    chains = {int(x["chainId"]): x for x in bridge["chains"]}
+    src = chains.get(chain_id)
+    dst = chains.get(WITHDRAWAL_NETWORK.chain_id)
+    if src is None or dst is None or not src.get("globalWithdraw"):
+        raise ApiError("Unexpected RISE bridge chains")
+    if src.get("paused") or dst.get("paused"):
+        raise ApiError(f"RISE bridge to {WITHDRAWAL_NETWORK.name.title()} is paused")
+
+    src_eid, dst_eid = int(src["eid"]), int(dst["eid"])
+    item = utils.first(
+        [
+            x
+            for x in bridge["tokens"]
+            if x["chains"].get(str(src_eid), {}).get("address", "").lower() == rise_usdc.lower()
+        ]
+    )
+    dst_address = (item or {}).get("chains", {}).get(str(dst_eid), {}).get("address", "")
+    if (
+        item is None
+        or int(item["decimals"]) != WITHDRAWAL_TOKEN.decimals
+        or dst_address.lower() != WITHDRAWAL_TOKEN.address.lower()
+    ):
+        raise ApiError("Unexpected RISE bridge USDC route")
+
+    symbol = item["chains"][str(src_eid)].get("symbol", "USDC.e")
+    return RiseWithdrawalRoute(
+        src_eid=src_eid,
+        dst_eid=dst_eid,
+        router=src["globalWithdraw"],
+        token=EvmToken(symbol, rise_usdc, WITHDRAWAL_TOKEN.decimals),
+        network=WITHDRAWAL_NETWORK,
+        dst_token=WITHDRAWAL_TOKEN,
+    )
+
+
+def _bridge_job_state(item: dict[str, Any]) -> str:
+    """Delivered, failed or pending, read the way the web app's transfer history reads it."""
+    lz_status = str(item.get("lz_status") or "").lower()
+    status = str(item.get("status") or "").lower()
+    if "deliver" in lz_status or "completed" in status:
+        return "delivered"
+    if any(x in lz_status for x in ("fail", "block")) or any(
+        x in status for x in ("fail", "error")
+    ):
+        return "failed"
+    return "pending"
 
 
 def _from_x18(value: Decimal | int | str) -> Decimal:
@@ -866,6 +1026,196 @@ class RiseClient:
                 },
             )
         return len(orders)
+
+    # MARK: Withdrawals
+
+    async def _rpc_decode(self, to: str, signature: str, args: list, types: list[str]) -> tuple:
+        inputs = signature[signature.index("(") + 1 : -1]
+        data = abi_encode(inputs.split(",") if inputs else [], args).hex()
+        result = await self._rpc_call(to, _selector(signature) + data)
+        return abi_decode(types, bytes.fromhex(result.removeprefix("0x")))
+
+    async def _collateral_manager(self) -> str:
+        return (await self._system_config())["addresses"]["collateral_manager"]
+
+    @ttl_cache(3600)
+    async def _withdrawal_route(self) -> RiseWithdrawalRoute:
+        cfg = await self._system_config()
+        bridge = await self._call("GET", f"{BRIDGE_API_URL}/v1/bridge/config")
+        return _withdrawal_route(bridge, int(cfg["chain"]["chain_id"]), cfg["addresses"]["usdc"])
+
+    @ttl_cache(3600)
+    async def _collateral_domain(self) -> dict[str, Any]:
+        # The permit is verified by the collateral manager, not the auth domain of _domain().
+        manager = await self._collateral_manager()
+        fields, name, version, chain_id, contract, _, _ = await self._rpc_decode(
+            manager,
+            "eip712Domain()",
+            [],
+            ["bytes1", "string", "string", "uint256", "address", "bytes32", "uint256[]"],
+        )
+        if fields[0] != EIP712_DOMAIN_FIELDS or contract.lower() != manager.lower():
+            raise ApiError("Unexpected RISE collateral manager EIP-712 domain")
+        return {
+            "name": name,
+            "version": version,
+            "chainId": chain_id,
+            "verifyingContract": contract,
+        }
+
+    async def _withdrawal_fee(self, route: RiseWithdrawalRoute, amount: int) -> int:
+        fee, _ = await self._rpc_decode(
+            route.router,
+            "quote(address,uint256,uint32,address,address)",
+            [route.token.address, amount, route.dst_eid, self.address, self.address],
+            ["uint256", "(uint256,uint256)"],
+        )
+        return fee
+
+    async def _withdrawal_blocker(self, route: RiseWithdrawalRoute) -> str | None:
+        orders, positions, (blocked,) = await asyncio.gather(
+            self._open_orders(),
+            self.positions(),
+            self._rpc_decode(route.router, "isBlocked(address)", [self.address], ["bool"]),
+        )
+        if blocked:
+            return "blocked by the bridge"
+        if orders and positions:
+            return "open positions and orders"
+        if positions:
+            return "open positions"
+        if orders:
+            return "open orders"
+        return None
+
+    async def withdrawal_info(self) -> WithdrawalInfo:
+        route = await self._withdrawal_route()
+        if not await self.registered():
+            return WithdrawalInfo(
+                "RISE",
+                route.network,
+                route.dst_token,
+                Decimal(0),
+                Decimal(0),
+                unavailable="not registered",
+                fee_included=True,
+            )
+
+        manager = await self._collateral_manager()
+        balance, (withdrawable,), blocker = await asyncio.gather(
+            self.balance(),
+            self._rpc_decode(manager, "getWithdrawableUSDC(address)", [self.address], ["uint256"]),
+            self._withdrawal_blocker(route),
+        )
+        available = _from_x18(withdrawable)
+        units = int(available.scaleb(route.token.decimals))
+        fee = Decimal(0)
+        if units > 0:
+            try:
+                fee = Decimal(await self._withdrawal_fee(route, units)).scaleb(
+                    -route.token.decimals
+                )
+            except ApiError as error:
+                # quote() reverts when the amount does not cover the fee.
+                logger.warning(f"Bridge fee quote failed: {error}")
+                blocker = blocker or "no fee quote"
+
+        return WithdrawalInfo(
+            "RISE",
+            route.network,
+            route.dst_token,
+            balance,
+            available,
+            unavailable=blocker,
+            fee=fee,
+            fee_included=True,
+        )
+
+    async def _withdrawal_preflight(self, route: RiseWithdrawalRoute, amount: int) -> None:
+        params = {
+            "srcEid": route.src_eid,
+            "dstEid": route.dst_eid,
+            "token": route.token.address,
+            "sender": self.address,
+            "receiver": self.address,
+            "amount": amount,
+        }
+        url = f"{BRIDGE_API_URL}/v1/bridge/withdrawals/preflight"
+        rep = await self.http.request("GET", url, params=params)
+        if rep.status_code == 409:
+            raise ApiError("RISE bridge waits for a deposit to finalize", rep)
+        if not rep.ok or rep.json().get("allowed") is False:
+            raise ApiError("RISE bridge preflight refused", rep)
+
+    async def _wait_for_bridge_job(self, job_id: str) -> str | None:
+        url = f"{BRIDGE_API_URL}/v1/bridge/history/{self.address}"
+        deadline = time.monotonic() + WITHDRAWAL_TIMEOUT_SEC
+        while time.monotonic() < deadline:
+            data = await self._call("GET", url, params={"limit": 20, "offset": 0})
+            item = utils.first([x for x in data.get("items", []) if x.get("job_id") == job_id])
+            state = _bridge_job_state(item) if item else "pending"
+            if item and state == "delivered":
+                return item.get("lz_dst_tx_hash")
+            if item and state == "failed":
+                raise ApiError(f"RISE bridge withdrawal failed: job {job_id}, {item.get('status')}")
+
+            await asyncio.sleep(WITHDRAWAL_POLL_DELAY)
+
+        raise ApiError(f"RISE bridge withdrawal not delivered in time: job {job_id}")
+
+    async def withdraw(self, amount: Decimal) -> str:
+        route = await self._withdrawal_route()
+        symbol = route.token.symbol
+        amount = withdrawal_amount(amount, route.token.decimals)
+        logger.info(f"Withdraw {amount:,.2f} {symbol}")
+
+        info = await self.withdrawal_info()
+        if info.unavailable:
+            raise ApiError(f"Withdrawal blocked: {info.unavailable}")
+        safe_amount = withdrawal_limit(info.balance, info.available, fee_included=True)
+        if amount > safe_amount:
+            raise ApiError(f"Withdrawal exceeds safe {symbol} amount: {safe_amount} < {amount}")
+
+        units = to_token_units(amount, route.token)
+        fee = await self._withdrawal_fee(route, units)
+        if units <= fee:
+            fee_amount = Decimal(fee).scaleb(-route.token.decimals)
+            raise ApiError(f"Withdrawal must exceed the {fee_amount} {symbol} fee")
+        await self._withdrawal_preflight(route, units)
+
+        manager = await self._collateral_manager()
+        (nonce,), domain = await asyncio.gather(
+            self._rpc_decode(manager, "nonces(address)", [self.address], ["uint256"]),
+            self._collateral_domain(),
+        )
+        permit = RiseWithdrawalPermit(
+            route=route,
+            verifier=manager,
+            owner=self.address,
+            receiver=self.address,
+            amount=units,
+            fee=fee,
+            nonce=nonce,
+            deadline=int(time.time()) + WITHDRAWAL_PERMIT_TTL_SEC,
+        )
+        message = encode_typed_data(full_message=permit.typed_data(domain))
+        signature = "0x" + self.account.sign_message(message).signature.hex()
+        request = permit.request(signature, f"withdraw-{uuid.uuid4()}")
+        rep = await self.http.request(
+            "POST", f"{APP_URL}/api/bridge/withdraw", json=request, retry=False
+        )
+        if not rep.ok:
+            raise ApiError("RISE bridge withdrawal failed", rep)
+        job_id = rep.json().get("jobId")
+        if not job_id:
+            raise ApiError("RISE bridge withdrawal returned no job", rep)
+
+        net = Decimal(units - fee).scaleb(-route.token.decimals)
+        logger.info(f"Withdrawal submitted: job {job_id}, {net:,.2f} USDC to arrive")
+        tx_hash = await self._wait_for_bridge_job(str(job_id))
+        delivered = route.network.tx_url(tx_hash) if tx_hash else f"job {job_id}"
+        logger.success(f"Withdrawal delivered: {delivered}")
+        return str(job_id)
 
     # MARK: Profile
 

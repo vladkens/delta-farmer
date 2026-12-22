@@ -3,13 +3,14 @@ from decimal import Decimal
 import pytest
 
 from apps.lighter import (
-    _select_account,
+    _select_withdrawal,
     core_twins,
     hedge_accounts,
     hedge_pairs,
     make_core_twin,
 )
 from clients.lighter import LighterCoreClient, LighterRobinhoodClient
+from lib.cli import select_account
 from lib.errors import AppError
 from lib.models import AccountConfig
 from strategy import AppConfig, TradeConfig
@@ -127,12 +128,23 @@ async def test_two_accounts_on_one_wallet_are_refused():
             await client.close()
 
 
-async def test_money_and_referral_commands_never_reach_a_core_twin(wallets):
-    # deposit, withdraw and useref act on configured accounts only, which are RH clients.
+async def test_deposit_and_referral_commands_never_reach_a_core_twin(wallets):
+    # deposit and useref act on configured accounts only, which are RH clients.
     accounts, _ = wallets
 
     with pytest.raises(AppError, match="Account not found: main@core"):
-        _select_account(accounts, accounts, "main@core")
+        select_account(accounts, accounts, "main@core")
+
+
+async def test_withdraw_reaches_a_core_twin_only_by_its_name(wallets):
+    accounts, cores = wallets
+
+    assert _select_withdrawal(accounts, accounts, cores, None) == accounts
+    assert _select_withdrawal(accounts, accounts, cores, "alt") == [accounts[1]]
+    assert _select_withdrawal(accounts, accounts, cores, "alt@core") == [cores["alt"]]
+    # A disabled account's twin stays out, like the account itself.
+    with pytest.raises(AppError, match="Account is disabled: alt"):
+        _select_withdrawal(accounts, accounts[:1], cores, "alt@core")
 
 
 @pytest.mark.parametrize("hedged", [set(), {"main", "alt"}])

@@ -10,6 +10,7 @@ import sys
 import time
 import tomllib
 from collections.abc import Callable, Coroutine, Sequence
+from decimal import Decimal
 from typing import Any, Protocol
 
 from pydantic import BaseModel, Field
@@ -48,6 +49,22 @@ LOGIN_PROXY_WARNING_ATTEMPTS = 3
 
 def eprint(*args, **kwargs):
     print(*args, **kwargs, file=sys.stderr)
+
+
+def select_account[T: AddressClient](
+    all_accs: list[T], act_accs: list[T], name: str | None
+) -> list[T]:
+    """The enabled accounts, or the one named by `-a`, which must be enabled."""
+    if name is None:
+        return act_accs
+
+    account = next((acc for acc in all_accs if acc.name == name), None)
+    if account is None:
+        raise AppError(f"Account not found: {name}")
+    if account not in act_accs:
+        raise AppError(f"Account is disabled: {name}")
+
+    return [account]
 
 
 def noop_command(exchange: str, command: str) -> None:
@@ -328,7 +345,11 @@ async def create_cli(
     deposit_parser.add_argument("-a", "--account", metavar="NAME", help="Use one enabled account")
     withdraw_parser = sub.add_parser("withdraw", help="Withdraw funds")
     withdraw_parser.add_argument("-a", "--account", metavar="NAME", help="Use one enabled account")
-    withdraw_parser.add_argument("--full", action="store_true", help="Withdraw the full balance")
+    withdraw_amount = withdraw_parser.add_mutually_exclusive_group()
+    withdraw_amount.add_argument("--full", action="store_true", help="Withdraw the full balance")
+    withdraw_amount.add_argument(
+        "-q", "--quantity", type=Decimal, metavar="USD", help="Withdraw this amount per account"
+    )
     for command, setup in (custom_commands or {}).items():
         parser = sub.add_parser(command, help=f"Run {command} tools")
         setup(parser)

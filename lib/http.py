@@ -2,7 +2,9 @@
 # Copyright (c) vladkens | MIT License | If it compiles, ship it
 import asyncio
 import hashlib
+import os
 
+import certifi
 from curl_cffi.requests import AsyncSession, Response, errors
 from curl_cffi.requests.session import HttpMethod
 
@@ -54,6 +56,15 @@ def parse_proxy(proxy: str | None) -> str | None:
     return proxy
 
 
+def ca_bundle() -> str:
+    # curl_cffi falls back to the system file, and macOS /etc/ssl/cert.pem lacks the Robinhood RPC root
+    for name in ("SSL_CERT_FILE", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE"):
+        path = os.environ.get(name)
+        if path and os.path.exists(path):
+            return path
+    return certifi.where()
+
+
 class AsyncHttp:
     def __init__(
         self,
@@ -70,6 +81,7 @@ class AsyncHttp:
         self._cookies_hash = None
         self.session = AsyncSession(
             impersonate="chrome",
+            verify=ca_bundle(),  # type: ignore
             headers=headers,
             proxy=parse_proxy(proxy),
             timeout=(10, 60),  # (connect, read)
