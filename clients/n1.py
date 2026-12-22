@@ -24,6 +24,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
 from cryptography.hazmat.primitives.hashes import SHA256
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+from curl_cffi.requests import errors
 from eth_account import Account
 from eth_account.messages import encode_defunct
 from eth_account.signers.local import LocalAccount
@@ -59,6 +60,7 @@ WITHDRAWAL_MIN_RECEIVED = Decimal(3)
 WITHDRAWAL_TIMEOUT_SEC = 2 * 60 * 60
 WITHDRAWAL_POLL_DELAY = 30
 WITHDRAWAL_FAILED = ("cancelled", "needs_review", "submission_uncertain")
+REQUEST_ERRORS = (ApiError, errors.CurlError, errors.RequestsError)
 _POINTS_GENESIS = datetime(2026, 2, 3, tzinfo=UTC)  # week 1 start (Tuesday)
 
 # MARK: Protobuf codec (minimal, hand-rolled for Nord actions)
@@ -572,13 +574,14 @@ class N1Client:
         assert self._session_id is not None and self._account_id is not None
         return self._session_id, self._account_id
 
-    async def _submit_raw(self, action: bytes, sig: bytes) -> dict:
+    async def _submit_raw(self, action: bytes, sig: bytes, *, retry: bool = True) -> dict:
         raw = _vi(len(action)) + action
         rep = await self.http.request(
             "POST",
             "/action",
             data=raw + sig,
             headers={"Content-Type": "application/octet-stream"},
+            retry=retry,
         )
         if not rep.ok:
             raise ApiError("Nord /action failed", rep)
@@ -1051,7 +1054,7 @@ class N1Client:
         while time.monotonic() < deadline:
             try:
                 data = await self._app("GET", "/v1/app/unifold-withdrawals")
-            except ApiError as e:
+            except REQUEST_ERRORS as e:
                 logger.warning(f"N1 withdrawal {withdrawal_id} status unavailable: {e}")
                 data = {"withdrawals": []}
             item = utils.first([x for x in data["withdrawals"] if x["id"] == withdrawal_id])
@@ -1101,40 +1104,45 @@ class N1Client:
         data = await self._app("POST", "/v1/app/unifold-withdrawals", request)
         withdrawal_id = data["withdrawal"]["id"]
         path = f"/v1/app/unifold-withdrawals/{withdrawal_id}"
+
+        async def cancel() -> None:
+            try:
+                await self._app("POST", f"{path}/cancel", {})
+            except REQUEST_ERRORS as e:
+                logger.warning(f"Cancel N1 withdrawal {withdrawal_id} failed: {e}")
+
         try:
             if data["verifiedWithdrawalIntentAddress"] != wallet["address"]:
                 raise ApiError(f"N1 changed the withdrawal route: {withdrawal_id}")
             if data["withdrawal"]["status"] != "prepared" or data["withdrawal"]["nordActionId"]:
                 raise ApiError(f"N1 withdrawal {withdrawal_id} already started")
+            action = _withdraw_action(
+                await self._get_server_ts(),
+                token["tokenId"],
+                units,
+                base58.b58decode(wallet["address"]),
+                base58.b58decode(solana_addr),
+                token["symbol"],
+                token["decimals"],
+            )
+            sig = await self._turnkey.sign_payload((_vi(len(action)) + action).hex())
             await self._app("POST", f"{path}/start-submission", {})
-        except ApiError:
-            try:
-                await self._app("POST", f"{path}/cancel", {})
-            except ApiError as e:
-                logger.warning(f"Cancel N1 withdrawal {withdrawal_id} failed: {e}")
+        except Exception:
+            await cancel()
             raise
 
-        action = _withdraw_action(
-            await self._get_server_ts(),
-            token["tokenId"],
-            units,
-            base58.b58decode(wallet["address"]),
-            base58.b58decode(solana_addr),
-            token["symbol"],
-            token["decimals"],
-        )
-        sig = await self._turnkey.sign_payload((_vi(len(action)) + action).hex())
         try:
-            receipt = await self._submit_raw(action, sig)
-        except ApiError as e:
+            receipt = await self._submit_raw(action, sig, retry=False)
+        except REQUEST_ERRORS as e:
             raise ApiError(f"Nord Withdraw for {withdrawal_id} in unknown state: {e}") from e
         if "error" in receipt or "withdraw" not in receipt:
+            await cancel()
             raise ApiError(f"Nord Withdraw for {withdrawal_id} failed: {receipt}")
 
         action_id, result = receipt["action_id"], receipt["withdraw"]
         try:
             await self._app("POST", f"{path}/nord-action", {"nordActionId": str(action_id)})
-        except ApiError as e:
+        except REQUEST_ERRORS as e:
             logger.warning(f"Attach Nord action {action_id} to {withdrawal_id} failed: {e}")
 
         net = Decimal(result["amount"]).scaleb(-token["decimals"])
