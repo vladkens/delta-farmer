@@ -6,7 +6,6 @@ from decimal import ROUND_FLOOR, Decimal
 from typing import NamedTuple, Protocol
 
 from lib.errors import AppError
-from lib.evm import EvmNetwork, EvmToken
 from lib.logger import logger
 from lib.table import AutoTable, Column
 from lib.utils import confirm, format_duration
@@ -24,15 +23,35 @@ class WithdrawalClient(Protocol):
     async def withdraw(self, amount: Decimal) -> str: ...
 
 
+class WithdrawalNetwork(Protocol):
+    @property
+    def name(self) -> str: ...
+
+    @property
+    def chain_id(self) -> int | None: ...
+
+
+class WithdrawalToken(Protocol):
+    @property
+    def symbol(self) -> str: ...
+
+    @property
+    def decimals(self) -> int: ...
+
+
 @dataclass(frozen=True)
 class WithdrawalInfo:
     exchange: str
-    network: EvmNetwork
-    token: EvmToken
+    network: WithdrawalNetwork
+    token: WithdrawalToken
     balance: Decimal
     available: Decimal
     unavailable: str | None = None
     fee: Decimal = Decimal(0)
+    # The account pays the amount and the wallet receives it less the fee; otherwise the fee is
+    # charged on top and the wallet receives the full amount.
+    fee_included: bool = False
+    min_amount: Decimal = Decimal(0)
 
 
 class WithdrawalStatus(NamedTuple):
@@ -49,6 +68,13 @@ class WithdrawalPlanItem[T: WithdrawalClient]:
     fee: Decimal
     amount: Decimal
     status: WithdrawalStatus
+    fee_included: bool = False
+
+    @property
+    def after(self) -> Decimal:
+        if self.amount <= 0:
+            return self.balance
+        return self.balance - withdrawal_debit(self.amount, self.fee, self.fee_included)
 
 
 def withdrawal_amount(amount: Decimal, decimals: int) -> Decimal:
@@ -58,12 +84,20 @@ def withdrawal_amount(amount: Decimal, decimals: int) -> Decimal:
     return amount
 
 
+def withdrawal_debit(amount: Decimal, fee: Decimal, fee_included: bool = False) -> Decimal:
+    """What the exchange balance loses for a withdrawal of `amount`."""
+    return amount if fee_included else amount + fee
+
+
 def withdrawal_limit(
     balance: Decimal,
     available: Decimal,
     fee: Decimal = Decimal(0),
+    *,
+    fee_included: bool = False,
 ) -> Decimal:
-    return min(max(available, Decimal(0)), max(balance - fee, Decimal(0)))
+    balance -= Decimal(0) if fee_included else fee
+    return min(max(available, Decimal(0)), max(balance, Decimal(0)))
 
 
 def _make_plan[T: WithdrawalClient](
@@ -72,73 +106,46 @@ def _make_plan[T: WithdrawalClient](
     target: Decimal | None,
     minimum: Decimal,
 ) -> WithdrawalPlanItem[T]:
-    available = withdrawal_limit(info.balance, info.available, info.fee)
-    if info.unavailable:
+    available = withdrawal_limit(
+        info.balance, info.available, info.fee, fee_included=info.fee_included
+    )
+    minimum = max(minimum, info.min_amount)
+
+    def item(amount: Decimal, text: str, problem: bool = False) -> WithdrawalPlanItem[T]:
         return WithdrawalPlanItem(
             account,
             target,
             info.balance,
             available,
             info.fee,
-            Decimal(0),
-            WithdrawalStatus(info.unavailable, True),
+            amount,
+            WithdrawalStatus(text, problem),
+            info.fee_included,
         )
+
+    if info.unavailable:
+        return item(Decimal(0), info.unavailable, True)
 
     if target is not None and info.balance <= target:
-        return WithdrawalPlanItem(
-            account,
-            target,
-            info.balance,
-            available,
-            info.fee,
-            Decimal(0),
-            WithdrawalStatus("target reached", False),
-        )
+        return item(Decimal(0), "target reached")
 
-    requested = available if target is None else min(info.balance - target - info.fee, available)
+    # The balance keeps the target after the whole debit, fee included.
+    fee_on_top = Decimal(0) if info.fee_included else info.fee
+    requested = available if target is None else min(info.balance - target - fee_on_top, available)
     if target is not None and info.balance - target < minimum:
-        return WithdrawalPlanItem(
-            account,
-            target,
-            info.balance,
-            available,
-            info.fee,
-            Decimal(0),
-            WithdrawalStatus("gap below minimum", False),
-        )
+        return item(Decimal(0), "gap below minimum")
 
     if available <= 0:
-        return WithdrawalPlanItem(
-            account,
-            target,
-            info.balance,
-            available,
-            info.fee,
-            Decimal(0),
-            WithdrawalStatus("nothing to withdraw", False),
-        )
+        return item(Decimal(0), "nothing to withdraw")
 
     if requested < minimum:
-        return WithdrawalPlanItem(
-            account,
-            target,
-            info.balance,
-            available,
-            info.fee,
-            Decimal(0),
-            WithdrawalStatus(f"safe amount <${minimum:,.2f}", False),
-        )
+        return item(Decimal(0), f"safe amount <${minimum:,.2f}")
 
     amount = withdrawal_amount(requested, info.token.decimals)
-    return WithdrawalPlanItem(
-        account,
-        target,
-        info.balance,
-        available,
-        info.fee,
-        amount,
-        WithdrawalStatus("withdraw", False),
-    )
+    if info.fee_included and amount <= info.fee:
+        return item(Decimal(0), f"safe amount ≤ ${info.fee:,.2f} fee")
+
+    return item(amount, "withdraw")
 
 
 def _target_label(cfg: DepositConfig) -> str:
@@ -175,16 +182,18 @@ async def run_withdrawals[T: WithdrawalClient](
     if cfg.balance_transfer_delay.min != cfg.balance_transfer_delay.max:
         delay += f"–{format_duration(cfg.balance_transfer_delay.max)}"
 
-    print(f"Network: {network} ({asset.network.chain_id}), token: {asset.token.symbol}")
+    if asset.network.chain_id is not None:
+        network += f" ({asset.network.chain_id})"
+    minimum = max(cfg.deposit_min_amount, asset.min_amount)
+    fee = f"${asset.fee:,.2f}" + (" from amount" if asset.fee_included else "")
+
+    print(f"Network: {network}, token: {asset.token.symbol}")
     if withdraw_full:
-        print(
-            f"Withdrawal: full balance, minimum: ${cfg.deposit_min_amount:,.2f}, "
-            f"fee: ${asset.fee:,.2f}, delay: {delay}"
-        )
+        print(f"Withdrawal: full balance, minimum: ${minimum:,.2f}, fee: {fee}, delay: {delay}")
     else:
         print(
-            f"Balance target: {_target_label(cfg)}, minimum: ${cfg.deposit_min_amount:,.2f}, "
-            f"fee: ${asset.fee:,.2f}, delay: {delay}"
+            f"Balance target: {_target_label(cfg)}, minimum: ${minimum:,.2f}, "
+            f"fee: {fee}, delay: {delay}"
         )
     print()
 
@@ -206,8 +215,7 @@ async def run_withdrawals[T: WithdrawalClient](
         values = [row.account.name]
         if not withdraw_full:
             values.append(row.target)
-        after = row.balance - row.amount - (row.fee if row.amount > 0 else Decimal(0))
-        values.extend([row.balance, row.amount, after])
+        values.extend([row.balance, row.amount, row.after])
         values.append(status)
         tbl.add_row(*values)
 
