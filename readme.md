@@ -20,7 +20,7 @@ Automated delta-neutral trading for crypto points farming. Run two-sided hedges 
 - 🎛️ **Flexible strategy controls** — configure markets, size, leverage, timing, entry rules, and risk limits
 - 👥 **Pools and parallel groups** — run independent strategies and periodically regroup accounts by balance
 - 🛡️ **Safer execution** — use market or maker-first orders with preflight checks and full-cycle cleanup
-- 💸 **Funding automation** — deposit and withdraw on Omni or Lighter, move assets across EVM networks, or send them to a CEX
+- 💸 **Funding automation** — deposit on Omni or Lighter, withdraw from Omni, Lighter, Pacifica, or RISE, move assets across EVM networks, or send them to a CEX
 - 📊 **Monitoring and alerts** — track balances, positions, points, volume, and P/L with Telegram notifications
 
 ---
@@ -51,12 +51,12 @@ Each exchange has a launcher under `apps/`. Use the launcher name as `<app>` in 
 | `n1`       | [N1](https://app.n1.xyz/r/vladkens)                               | EVM    | —                  | —                             |
 | `nado`     | [Nado](https://app.nado.xyz?join=yUAjz7a)                         | EVM    | —                  | —                             |
 | `omni`     | [Omni](https://omni.variational.io)                               | EVM    | Yes                | Competition status and opt-in |
-| `pacifica` | [Pacifica](https://app.pacifica.fi?referral=uid127)               | Solana | —                  | —                             |
-| `rise`     | [RISE](https://www.rise.trade/)                                   | EVM    | —                  | —                             |
+| `pacifica` | [Pacifica](https://app.pacifica.fi?referral=uid127)               | Solana | Withdraw only      | —                             |
+| `rise`     | [RISE](https://www.rise.trade/)                                   | EVM    | Withdraw only      | —                             |
 
 Delta-farmer previously supported Ethereal and HyENA. Both projects have closed and their launchers were removed; `scripts/weekly.py` still includes their cached history.
 
-The `lighter` launcher serves both Lighter deployments. Every account trades on Robinhood Chain, and the same wallet on [Lighter Core](https://app.lighter.xyz/) is the account's Core twin. Deposits, withdrawals, referral codes, and points reporting exist on Robinhood Chain only. A pool can hedge each account's Robinhood Chain position with its Core twin to earn the points program's hedge boost, described in "Lighter RH and Core hedge" below.
+The `lighter` launcher serves both Lighter deployments. Every account trades on Robinhood Chain, and the same wallet on [Lighter Core](https://app.lighter.xyz/) is the account's Core twin. Deposits, referral codes, and points reporting exist on Robinhood Chain only; `withdraw -a main@core` withdraws from account `main`'s Core twin. A pool can hedge each account's Robinhood Chain position with its Core twin to earn the points program's hedge boost, described in "Lighter RH and Core hedge" below.
 
 ## Installation
 
@@ -159,7 +159,7 @@ uv run apps/omni.py close
 | `proxy`                                      | All active launchers                 | Check configured proxies, public IPs, and latency.                               |
 | `move [SOURCE] [TARGET] [-a ACCOUNT] [-q QUANTITY]` | Lighter, N1, Nado, Omni, and RISE | Show wallet balances or execute an EVM move or CEX transfer.                     |
 | `deposit [-a NAME]`                          | Omni and Lighter                     | Top exchange balances up toward their configured targets.                        |
-| `withdraw [-a NAME] [--full]`                | Omni and Lighter                     | Withdraw toward configured targets or withdraw the full safe balance.            |
+| `withdraw [-a NAME] [--full]`                | Omni, Lighter, Pacifica, and RISE    | Withdraw toward configured targets or withdraw the full safe balance.            |
 | `useref CODE [-a NAME]`                      | Lighter                              | Apply a referral code to every enabled account or one selected account.           |
 | `competition`                                | Omni                                 | Show the active competition and offer to join eligible accounts.                 |
 | `clean`                                      | All active launchers                 | Delete locally cached exchange history.                                          |
@@ -351,7 +351,7 @@ trade_cooldown = { min = "5m", max = "10m" }
 
 Before the first run:
 
-- Fund the account on the Core web app by hand, then run `login`, which also logs in the Core twin of every account in a pool with `long_exchange`; `close` and `positions` cover both legs of those accounts, and the Core twin of any other enabled account once it is logged in. `deposit`, `withdraw`, and `useref` act on Robinhood Chain only. A wallet without a Core account stops `trade` with `Not registered`.
+- Fund the account on the Core web app by hand, then run `login`, which also logs in the Core twin of every account in a pool with `long_exchange`; `close` and `positions` cover both legs of those accounts, and the Core twin of any other enabled account once it is logged in. `deposit` and `useref` act on Robinhood Chain only, and `withdraw` reaches a Core twin only when named, as `-a main@core`. A wallet without a Core account stops `trade` with `Not registered`.
 - Configure only symbols that both deployments list; their market lists overlap partly. A market's spelling, lot size, and minimum order size can differ between the two, and a symbol missing on either one fails startup validation.
 - Keep `use_limit = false` and leave `hedge_delay` unset at first. A limit order on one deployment leaves the other deployment's leg directional for up to `limit_wait * (1 + limit_wait_retries)`, and the basis between the two order books adds to that exposure.
 - Smoke-test the Core leg as `uv run scripts/smoke.py lighter DOGE 15 -a main@core`; `-a main` tests the Robinhood Chain leg, and `-p hedge-crypto` names the pool as well. The script places real orders, so on a pools config it never guesses: with neither flag it exits with `name a pool with -p or an account with -a`.
@@ -360,7 +360,7 @@ Before the first run:
 
 ## Funding and wallet tools
 
-The `deposit` and `withdraw` commands manage exchange balances on Omni and Lighter. The `move` command is available through every EVM launcher and handles wallet balances, cross-network routes, and transfers to per-account CEX deposit addresses. Each operation shows the complete plan and asks for confirmation before sending anything.
+The `deposit` command tops up exchange balances on Omni and Lighter, and `withdraw` pulls them back from Omni, Lighter, Pacifica, and RISE. The `move` command is available through every EVM launcher and handles wallet balances, cross-network routes, and transfers to per-account CEX deposit addresses. Each operation shows the complete plan and asks for confirmation before sending anything.
 
 ### The `move` command
 
@@ -413,7 +413,7 @@ Cross-network and cross-asset moves use Relay. Routes longer than 10 minutes or 
 
 ### Deposits and withdrawals
 
-Automated deposits and withdrawals are currently supported only by the Omni and Lighter clients.
+Automated deposits are supported by the Omni and Lighter clients, and withdrawals also by Pacifica and RISE.
 
 #### Deposits
 
@@ -448,7 +448,11 @@ uv run apps/lighter.py withdraw
 uv run apps/lighter.py withdraw -a acc1 --full
 uv run apps/omni.py withdraw -a acc1
 uv run apps/omni.py withdraw --full
+uv run apps/lighter.py withdraw -a acc1@core --full
+uv run apps/pacifica.py withdraw --full
 ```
+
+Funds go to the account's own wallet: USDG on Robinhood Chain from Lighter, USDC on Arbitrum from Omni, Lighter Core, and RISE, and USDC on Solana from Pacifica. Pacifica and RISE take their fee out of the amount, while Omni and Lighter charge it on top.
 
 The plan accounts for exchange-reported availability and fees. Accounts with open positions or orders are identified before execution; a full withdrawal stops if any selected account is blocked.
 
