@@ -1135,9 +1135,11 @@ class N1Client:
             receipt = await self._submit_raw(action, sig, retry=False)
         except REQUEST_ERRORS as e:
             raise ApiError(f"Nord Withdraw for {withdrawal_id} in unknown state: {e}") from e
-        if "error" in receipt or "withdraw" not in receipt:
+        if "error" in receipt:
             await cancel()
             raise ApiError(f"Nord Withdraw for {withdrawal_id} failed: {receipt}")
+        if "withdraw" not in receipt:
+            raise ApiError(f"Nord Withdraw for {withdrawal_id} in unknown state: {receipt}")
 
         action_id, result = receipt["action_id"], receipt["withdraw"]
         try:
