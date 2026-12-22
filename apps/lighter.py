@@ -90,6 +90,16 @@ async def logged_in_cores(cores: Sequence[LighterCoreClient]) -> list[LighterCor
     return ready
 
 
+async def registered_cores(cores: Sequence[LighterCoreClient]) -> list[LighterCoreClient]:
+    """Twins that hold a Core account; a failed lookup is named in a warning and skipped."""
+    known = await asyncio.gather(*(_caught(acc.registered()) for acc in cores))
+    failed = [f"{acc.name}: {ok}" for acc, ok in zip(cores, known) if isinstance(ok, Exception)]
+    if failed:
+        logger.warning(f"Core lookup failed, no login: {'; '.join(failed)}")
+
+    return [acc for acc, ok in zip(cores, known) if ok is True]
+
+
 def hedge_accounts(cfg: AppConfig) -> set[str]:
     """Accounts of a strategy with long_exchange, whose wallets trade on Core too."""
     if cfg.strategy is not None:
@@ -480,13 +490,18 @@ async def main():
     )
     cfg = load_config(LighterConfig, cli.config)
     cores = {acc.name: make_core_twin(acc) for acc in cfg.accounts}
-    # Only a hedge trades on Core, so `login` signs in the twins of its accounts alone.
     hedged = hedge_accounts(cfg)
+    # `login` signs in the twins of a hedge, and those of other enabled accounts once they hold
+    # a Core account, so `withdraw`, `close` and `positions` can reach their funds.
+    extra_logins = [cores[acc.name] for acc in cfg.accounts if acc.name in hedged]
+    if cli.command == "login":
+        others = [cores[acc.name] for acc in cfg.accounts if acc.enabled and acc.name not in hedged]
+        extra_logins += await registered_cores(others)
     all_accs, act_accs = await setup_app(
         cli,
         cfg,
         LighterRobinhoodClient.from_config,
-        extra_logins=[cores[acc.name] for acc in cfg.accounts if acc.name in hedged],
+        extra_logins=extra_logins,
     )
     hedge_cores, other_cores = core_twins(act_accs, cores, hedged)
 
