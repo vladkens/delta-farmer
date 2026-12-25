@@ -116,15 +116,6 @@ class HyperLiquidClient:
             start_ms = page[-1]["time"] + 1
         return all_fills
 
-    async def fetch_fills(self, since: datetime | None = None) -> list[dict]:
-        """Fetch fills filtered by dex_prefix:
-        non-empty prefix → only fills with matching 'dex:' coin prefix;
-        empty prefix → only native HL fills (no ':' in coin)."""
-        all_fills = await self._fetch_fills(since)
-        if self.dex_prefix:
-            return [f for f in all_fills if f["coin"].startswith(f"{self.dex_prefix}:")]
-        return [f for f in all_fills if ":" not in f["coin"]]
-
     def _sign_l1_action(self, action: dict, nonce: int) -> dict:
         data: bytes = msgpack.packb(action, use_bin_type=True)  # type: ignore[assignment]
         data += struct.pack(">Q", nonce)

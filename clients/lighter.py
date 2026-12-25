@@ -1269,6 +1269,3 @@ class LighterRobinhoodClient(LighterCoreClient):
         logger.success(f"Deposit credited: {info.network.tx_url(tx_hash)}")
 
         return tx_hash
-
-    async def get_min_deposit_usd(self) -> Decimal:
-        return (await self.deposit_network()).min_amount

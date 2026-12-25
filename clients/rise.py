@@ -851,14 +851,6 @@ class RiseClient:
         data = await self._orders_page(statuses, market_id=market_id, limit=limit)
         return [await self._order_from_history(x) for x in data.get("orders", [])]
 
-    async def tpsl_orders(self) -> list[dict[str, Any]]:
-        data = await self._call(
-            "GET",
-            "/api/v1/orders/tpsl",
-            params={"account": self.address, "statuses": "TPSL_ORDER_STATUS_ACCEPTED"},
-        )
-        return list(data.get("orders", []))
-
     async def trade_history(
         self, limit: int = 100, since: datetime | None = None
     ) -> list[RiseTrade]:
@@ -885,14 +877,6 @@ class RiseClient:
 
     async def trades(self, since: datetime | None = None) -> list[RiseTrade]:
         return await self.trade_history(since=since)
-
-    async def transfer_history(self, limit: int = 50) -> list[dict[str, Any]]:
-        data = await self._call(
-            "GET",
-            "/api/v1/account/transfer-history",
-            params={"account": self.address, "limit": limit, "page": 1},
-        )
-        return list(data.get("items", []))
 
     async def _place_order(
         self,

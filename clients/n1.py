@@ -724,23 +724,6 @@ class N1Client:
                 return Decimal(str(bal["amount"]))
         return Decimal(0)
 
-    @ttl_cache(3600)
-    async def get_fee_rates(self) -> tuple[Decimal, Decimal]:
-        _, acc_id = await self._ensure_session()
-        try:
-            tier, brackets = await asyncio.gather(
-                self._call("GET", f"/account/{acc_id}/fee/tier"),
-                self._call("GET", "/fee/brackets/info"),
-            )
-            fees = dict(brackets)[tier]
-            scale = Decimal(1_000_000)
-            return (
-                Decimal(str(fees["taker_fee_ppm"])) / scale,
-                Decimal(str(fees["maker_fee_ppm"])) / scale,
-            )
-        except Exception:
-            return Decimal("0.00035"), Decimal("0.0001")
-
     async def get_leverage(self, symbol: str) -> int | None:
         return None  # Nord uses risk-based margin; leverage in N1 is frontend-only
 
