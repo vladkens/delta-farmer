@@ -17,7 +17,7 @@ from lib.errors import AppError
 from lib.http import ApiError
 from lib.store import DataStore
 from lib.table import AutoTable, Column, PeriodRow, render_stats
-from lib.utils import confirm, gather_accs, parse_filter, short_addr, to_period_day
+from lib.utils import ask, confirm, gather_accs, parse_filter, short_addr, to_period_day
 from strategy import load_config
 from strategy.deposit import DepositConfig, run_deposits
 from strategy.runner import close_all, print_positions, run_strategy
@@ -321,10 +321,7 @@ def pick_account(accs: list[OmniClient]) -> OmniClient:
 
     for i, acc in enumerate(accs, 1):
         print(f"{i:>3}  {acc.name}  {short_addr(acc.address)}")
-    try:
-        choice = input("Account number to sign with: ").strip()
-    except EOFError:
-        choice = ""
+    choice = ask("Account number to sign with: ")
     if not choice.isdecimal() or not 1 <= int(choice) <= len(accs):
         raise AppError("No account selected")
     return accs[int(choice) - 1]

@@ -23,6 +23,18 @@ from .logger import logger
 ACCOUNTS_CONCURRENCY = max(1, int(os.getenv("DF_ACCOUNTS_CONCURRENCY", "3")))
 
 
+def ask(prompt: str) -> str:
+    """A line typed by the user, empty at end of input."""
+    # asyncio's own SIGINT handler can't interrupt a blocking input()
+    previous_sigint = signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        return input(prompt).strip()
+    except EOFError:
+        return ""
+    finally:
+        signal.signal(signal.SIGINT, previous_sigint)
+
+
 def confirm(label: str) -> bool:
     prompt = f"{label} [y/N]: "
     previous_sigint = signal.signal(signal.SIGINT, signal.default_int_handler)
