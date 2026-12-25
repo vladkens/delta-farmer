@@ -1,6 +1,7 @@
 # delta-farmer | https://github.com/vladkens/delta-farmer
 # Copyright (c) vladkens | MIT License | Code so clean it squeaks
 import asyncio
+import math
 import random
 import time
 from collections.abc import Awaitable, Generator, Sequence
@@ -17,7 +18,13 @@ from lib.logger import logger
 from lib.utils import round_to_tick_size
 
 from .execution import close_all, error_detail
-from .models import MarketHoursMode, TradeConfig, TradingClient, trading_client_trace
+from .models import (
+    MAX_SPLIT_PARTS,
+    MarketHoursMode,
+    TradeConfig,
+    TradingClient,
+    trading_client_trace,
+)
 from .symbols import filter_exchange_symbols, unique_exchange_clients
 from .trade import (
     SIZE_OVERSHOOT_LIMIT,
@@ -33,6 +40,9 @@ from .trade import (
 USD_TICK = Decimal("0.01")
 SAFE_PCT = Decimal("0.96")  # leave 4% margin to avoid liquidation on leverage rounding
 PNL_MISMATCH_WARN_USD = 5.0
+DRIFT_RECHECK = 5  # seconds before a size drift is read again, venues may lag a fill
+REOPEN_QUOTES_POLL = 20  # seconds between quote checks after a reopening
+REOPEN_QUOTES_WAIT = 15 * 60  # give up on them after this long and close anyway
 
 
 def _format_error(exc: BaseException) -> str:
@@ -205,6 +215,7 @@ class DeltaStrategy:
         self.budget = budget if budget is not None else CycleBudget()
         self.initial_bal: float = 0.0
         self.last_total_pnl: float = 0.0
+        self._stop_warned = False
 
     # MARK: Core trading flow
 
@@ -317,19 +328,30 @@ class DeltaStrategy:
             await trade.load_qtys()
             await trade.check_min_sizes()
 
-        n_parts = await self._fit_parts(trades)
-        parts = [trade.split(n_parts) for trade in trades]
+        parts = await self._fit_parts(trades)
+        n_parts = len(parts[0])
 
         for trade in trades:
             await trade.check_leverage(self.cfg.leverage)
             await trade.log_plan()
 
+        self.log_stop_loss(trades)
+
         # 4. Open in rounds: one part of every trade per round, each round gated on entry quality
         opened = 0
+        aborted = False  # a safety check failed between parts: close at once, skip the hold
         msgid, stime, act_usd = None, time.time(), Decimal(0)
         for i, round_parts in enumerate(zip(*parts)):
             if i > 0 and self.stop_event and self.stop_event.is_set():
                 break  # keep the opened parts; monitoring sees the stop and closes them
+
+            if i > 0 and self.cfg.part_delay:
+                # Hold what is open with the usual safety checks before adding the next part.
+                for trade, trade_parts in zip(trades, parts):
+                    trade.keep(trade_parts[:i])
+                if not await self.monitor_trades(trades, int(self.cfg.part_delay.sample())):
+                    aborted = True
+                    break
 
             gate_ok = await asyncio.gather(*[part.gate(self.cfg) for part in round_parts])
             if not all(gate_ok):
@@ -348,22 +370,28 @@ class DeltaStrategy:
                 stime = time.time()
 
             for part in round_parts:
+                if n_parts > 1:
+                    logger.info(f"Part {i + 1}/{n_parts}:")
+                    await part.log_plan()
                 await part.open(self.cfg)
 
             opened = i + 1
             if n_parts > 1:
                 logger.info(f"Opened part {opened}/{n_parts}")
 
-        if opened < n_parts:
+        # The pauses between parts shrank the trades to what was open then; restore the full size.
+        if opened < n_parts or self.cfg.part_delay:
             for trade, trade_parts in zip(trades, parts):
                 trade.keep(trade_parts[:opened])
 
         # 5. Wait with safety checks
-        success = await self.monitor_trades(trades, duration)
+        success = False if aborted else await self.monitor_trades(trades, duration)
 
         # 6. Close in parts after a normal hold; a risk exit closes everything at once
         use_limit = self.cfg.use_limit and success
-        if success and opened > 1:
+        if success and self._custom_exit():
+            use_limit = await self._exit_in_parts(trades, opened, use_limit)
+        elif success and opened > 1:
             for remaining in range(opened, 1, -1):
                 for trade in trades:
                     await trade.reduce(self.cfg, remaining, use_limit=use_limit)
@@ -383,22 +411,141 @@ class DeltaStrategy:
 
     # MARK: Helpers
 
-    async def _fit_parts(self, trades: list[DeltaTrade]) -> int:
-        """Most parts, up to `trade_parts`, that keep every part at or above each exchange minimum."""
-        for n in range(self.cfg.trade_parts, 1, -1):
+    def _custom_exit(self) -> bool:
+        c = self.cfg
+        return bool(c.exit_parts or c.exit_part_delay or c.max_order_usd or self._exit_jitter() > 0)
+
+    def _exit_jitter(self) -> float:
+        j = self.cfg.exit_size_jitter
+        return self.cfg.part_size_jitter if j is None else j
+
+    def _exit_weights(self, trades: list[DeltaTrade], opened: int) -> list[Decimal]:
+        """Random exit part weights: `exit_parts` parts (default: as many as were opened), each
+        ±exit jitter, more parts if one would sell over `max_order_usd` on any leg."""
+        jitter = self._exit_jitter()
+        cap = self.cfg.max_order_usd
+        biggest = max((leg.size_usd for trade in trades for leg in trade.legs), default=Decimal(0))
+        n = max(self.cfg.sample_exit_parts() or opened, 1)
+
+        def draw(k: int) -> list[Decimal]:
+            return [Decimal(str(random.uniform(1 - jitter, 1 + jitter))) for _ in range(k)]
+
+        while True:
+            for _ in range(50):
+                weights = draw(n)
+                if cap is None or biggest * max(weights) / sum(weights) <= Decimal(str(cap)):
+                    return weights
+            if n >= MAX_SPLIT_PARTS:
+                logger.warning(f"Exit parts still above max_order_usd at {n} parts")
+                return weights
+            n += 1
+
+    async def _exit_in_parts(self, trades: list[DeltaTrade], opened: int, use_limit: bool) -> bool:
+        """Close in randomly sized parts with optional pauses; the last part is close().
+
+        Returns the use_limit to close the rest with: a failed safety check during a pause closes
+        everything at once with market orders.
+        """
+        weights = await self._fit_exit_min(trades, self._exit_weights(trades, opened))
+        n = len(weights)
+        for k in range(n):
+            pause = self.cfg.exit_part_delay if k > 0 else None
+            if pause and not await self.monitor_trades(trades, int(pause.sample())):
+                logger.warning("Safety check failed between exit parts; closing the rest")
+                return False
+
+            if k == n - 1:
+                break  # the final close() takes the exact rest
+
+            share = (weights[k], sum(weights[k:], Decimal(0)))
+            for trade in trades:
+                await trade.reduce(self.cfg, n - k, use_limit=use_limit, share=share)
+            logger.info(f"Closed part {k + 1}/{n}")
+
+        if n > 1:
+            logger.info(f"Closing last part {n}/{n}")
+        return use_limit
+
+    async def _fit_exit_min(
+        self, trades: list[DeltaTrade], weights: list[Decimal]
+    ) -> list[Decimal]:
+        """Drop the smallest exit parts until every part meets each venue's minimum order."""
+        legs = [(leg, trade.symbol) for trade in trades for leg in trade.legs]
+        mins = await asyncio.gather(*[leg.client.get_min_trade_usd(sym) for leg, sym in legs])
+        weights, wanted = list(weights), len(weights)
+        while len(weights) > 1:
+            share = min(weights) / sum(weights)
+            if all(leg.size_usd * share >= low for (leg, _), low in zip(legs, mins)):
+                break
+            weights.remove(min(weights))
+
+        if len(weights) < wanted:
+            logger.warning(f"Exit part below exchange minimum; using {len(weights)} parts")
+        return weights
+
+    def _entry_parts_for_cap(self, trades: list[DeltaTrade], n: int | None = None) -> int:
+        """Entry parts: `n` (default: drawn from `trade_parts`), or more if even an equal split is
+        over `max_order_usd`."""
+        n = self.cfg.sample_trade_parts() if n is None else n
+        cap = self.cfg.max_order_usd
+        if cap is None:
+            return n
+
+        biggest = max((leg.size_usd for trade in trades for leg in trade.legs), default=Decimal(0))
+        need = math.ceil(biggest / Decimal(str(cap)))
+        if need > n:
+            logger.info(f"Entry split into {min(need, MAX_SPLIT_PARTS)} parts to stay ≤ {cap:,.0f}")
+        return min(max(n, need), MAX_SPLIT_PARTS)
+
+    def _split_under_cap(
+        self, trades: list[DeltaTrade], n: int, jitter: tuple[float, float]
+    ) -> list[list[DeltaTrade]]:
+        """Split every trade in `n` random parts; with `max_order_usd`, redraw the random sizes
+        until no leg of any part is over it, and add a part only when redrawing cannot fit."""
+        cap = self.cfg.max_order_usd
+        if cap is None:
+            return [trade.split(n, *jitter) for trade in trades]
+
+        limit = Decimal(str(cap))
+        while True:
+            split: list[list[DeltaTrade]] = []
+            for _ in range(50):
+                split = [trade.split(n, *jitter) for trade in trades]
+                legs = [leg for parts in split for part in parts for leg in part.legs]
+                if all(leg.size_usd <= limit for leg in legs):
+                    return split
+            if n >= MAX_SPLIT_PARTS:
+                logger.warning(f"Entry parts still above max_order_usd at {n} parts")
+                return split
+            n += 1
+            logger.info(f"Entry split into {n} parts to stay ≤ {cap:,.0f}")
+
+    async def _fit_parts(self, trades: list[DeltaTrade]) -> list[list[DeltaTrade]]:
+        """Most parts, up to `trade_parts`, that keep every part at or above each exchange minimum.
+
+        Returns the planned parts of every trade: with jitter each split is random, so the parts
+        that passed the minimum check are the ones that get traded.
+        """
+        jitter = (self.cfg.part_size_jitter, self.cfg.hedge_split_jitter)
+        wanted = self.cfg.sample_trade_parts()  # drawn once per cycle
+        if not isinstance(self.cfg.trade_parts, int):  # a range: say what this cycle drew
+            logger.info(f"Entries this cycle: {wanted}")
+        n_max = self._entry_parts_for_cap(trades, wanted)
+        for n in range(n_max, 1, -1):
             try:
-                parts = [part for trade in trades for part in trade.split(n)]
+                split = self._split_under_cap(trades, n, jitter)
             except PartsTooSmall:  # fewer lots than parts; an invalid plan must not step down
                 continue
 
+            parts = [part for trade_parts in split for part in trade_parts]
             if not any([await part.below_min() for part in parts]):
-                if n < self.cfg.trade_parts:
+                if n < wanted:
                     logger.warning(f"Part size below exchange minimum; using {n} parts")
-                return n
+                return split
 
-        if self.cfg.trade_parts > 1:
+        if wanted > 1:
             logger.warning("Part size below exchange minimum; trading in one part")
-        return 1
+        return [trade.split(1) for trade in trades]
 
     async def monitor_trades(self, trades: list[DeltaTrade], duration: int) -> bool:
         logger.info(utils.wait_msg(duration))
@@ -408,6 +555,7 @@ class DeltaStrategy:
         combined_roi_limit = Decimal(str(self.cfg.combined_roi_limit))
 
         market_closed = False
+        quotes_by: float | None = None  # after a reopening: until when to insist on live quotes
         while True:
             if self.stop_event and self.stop_event.is_set():
                 logger.info("Stop event received, exiting early")
@@ -415,7 +563,12 @@ class DeltaStrategy:
 
             left = until - time.time()
             if left <= 0 and not market_closed:
-                return True
+                if quotes_by is None or time.time() >= quotes_by or await self._quotes_live(trades):
+                    return True
+
+                logger.info("No quotes yet after the reopening, holding on")
+                until = time.time() + REOPEN_QUOTES_POLL
+                left = REOPEN_QUOTES_POLL
 
             # Holding through a market closure is normal; the close waits until it reopens.
             await asyncio.sleep(
@@ -429,10 +582,26 @@ class DeltaStrategy:
                         if market_closed
                         else "Market reopened"
                     )
+                    if not market_closed and self.cfg.reopen_delay:
+                        pause = int(self.cfg.reopen_delay.sample())
+                        until = max(until, time.time() + pause)
+                        quotes_by = until + REOPEN_QUOTES_WAIT
+                        logger.info(f"Closing no earlier than in {utils.format_duration(pause)}")
                 if market_closed:
                     continue  # no prices while closed, and nothing could be closed anyway
 
                 summaries = await asyncio.gather(*[trade.state(self.cfg) for trade in trades])
+                if self.stop_loss_hit(trades, summaries):
+                    return False
+
+                bad = [s for s in summaries if not s.healthy]
+                if bad and all(s.only_size_drift for s in bad):
+                    logger.info("Position size looks off, reading it again before closing")
+                    await asyncio.sleep(DRIFT_RECHECK)
+                    summaries = await asyncio.gather(*[trade.state(self.cfg) for trade in trades])
+                    if self.stop_loss_hit(trades, summaries):
+                        return False
+
                 if any(not s.healthy for s in summaries):
                     for s in (s for s in summaries if not s.healthy):
                         logger.warning(f"Trade {s.symbol}: {s.close_reason}, closing...")
@@ -442,6 +611,57 @@ class DeltaStrategy:
                 if combined_roi is not None and abs(combined_roi) >= combined_roi_limit:
                     logger.info(f"Combined ROI hit {combined_roi:.2%}, closing...")
                     return False
+
+    def log_stop_loss(self, trades: list[DeltaTrade]) -> None:
+        """Log how far the price can go against the tightest leg (full size) before the stop."""
+        if self.cfg.stop_loss_pct is None:
+            return
+
+        stop = Decimal(str(self.cfg.stop_loss_pct))
+        moves = [
+            (stop * leg.balance / leg.size_usd, leg.client.name)
+            for trade in trades
+            for leg in trade.legs
+            if leg.size_usd > 0 and leg.balance > 0
+        ]
+        if moves:
+            move, name = min(moves)
+            logger.info(f"Stop-loss at {stop:.0%} of balance ≈ {move:.2%} adverse move ({name})")
+
+    def stop_loss_hit(self, trades: list[DeltaTrade], summaries: list[DeltaTradeSummary]) -> bool:
+        """True once an account's open loss reached stop_loss_pct of its cycle-start balance."""
+        if self.cfg.stop_loss_pct is None:
+            return False
+
+        stop = Decimal(str(self.cfg.stop_loss_pct))
+        bal = {leg.client.name: leg.balance for trade in trades for leg in trade.legs}
+        pnl: dict[str, Decimal] = {}
+        for s in summaries:
+            for name, value in s.leg_pnls.items():
+                pnl[name] = pnl.get(name, Decimal(0)) + value
+
+        losses = [(-value / bal[name], name) for name, value in pnl.items() if bal.get(name, 0) > 0]
+        if not losses:
+            return False
+
+        loss, name = max(losses)
+        if loss >= stop:
+            logger.warning(f"STOP-LOSS: {name} down {loss:.1%} of balance, closing everything...")
+            return True
+
+        if loss >= stop * Decimal("0.6") and not self._stop_warned:
+            self._stop_warned = True
+            logger.warning(f"{name} down {loss:.1%} of balance (stop at {stop:.0%})")
+        elif loss < stop * Decimal("0.4"):
+            self._stop_warned = False
+
+        return False
+
+    async def _quotes_live(self, trades: list[DeltaTrade]) -> bool:
+        """True once every leg's venue answers with a price again."""
+        calls = [leg.client.get_bbo(trade.symbol) for trade in trades for leg in trade.legs]
+        res = await asyncio.gather(*calls, return_exceptions=True)
+        return not any(isinstance(r, Exception) for r in res)
 
     async def _markets_open(self, trades: list[DeltaTrade]) -> bool:
         if self.cfg.market_hours == MarketHoursMode.OFF:
@@ -469,7 +689,14 @@ class DeltaStrategy:
         drift = limit_wait * 2
         seq_limit = limit_wait * self.cfg.symbols_per_trade
         open_at = now + timedelta(seconds=int(self.cfg.entry_gate_wait) + seq_limit + drift)
-        exit_at = int(duration) + seq_limit * self.cfg.trade_parts
+        # Planned window at the most parts a cycle can draw, so a long draw still fits the hours.
+        n_entry = self.cfg.trade_parts_max
+        exit_at = int(duration) + seq_limit * n_entry
+        if self.cfg.part_delay:
+            exit_at += int(self.cfg.part_delay.max) * (n_entry - 1)
+        if self.cfg.exit_part_delay:
+            n_exit = self.cfg.exit_parts_max or n_entry
+            exit_at += int(self.cfg.exit_part_delay.max) * (n_exit - 1)
         close_at = open_at + timedelta(seconds=exit_at)
 
         async def check(client: TradingClient, symbol: str) -> bool:

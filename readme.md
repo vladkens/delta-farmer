@@ -296,6 +296,21 @@ trade_parts = 4
 
 Each part keeps the accounts balanced and passes the entry-quality check before it opens. If a later part fails that check, the cycle keeps the parts already opened. Positions are closed in the same number of parts after a normal hold; a safety exit closes everything at once. Every part must meet the exchange minimum order size, and the default `trade_parts = 1` keeps single orders.
 
+Parts can also differ in number and size, with a pause between them:
+
+```toml
+trade_parts = { min = 4, max = 7 }            # number of entries, drawn every cycle
+part_delay = { min = "2m", max = "4m" }       # pause between entries
+part_size_jitter = 0.1                        # entries differ in size by up to ±10%
+hedge_split_jitter = 0.3                      # hedges share each entry differently, ±30%
+exit_parts = { min = 4, max = 7 }             # number of exits; as many as entries if unset
+exit_part_delay = { min = "2m", max = "4m" }  # pause between exits
+exit_size_jitter = 0.1                        # same as part_size_jitter if unset
+max_order_usd = 50000                         # no single order above this; adds parts if needed
+```
+
+Every entry stays delta-neutral, and each hedge still ends up with exactly its planned total. Safety checks run during the pauses: if one fails, no further part opens and everything closes at once. `trade_duration` starts after the last entry. All of these are off by default.
+
 ### Safety settings
 
 ```toml
@@ -309,6 +324,10 @@ market_hours = "auto"
 While a cycle is open, the strategy checks position count, missing legs, size drift, per-position ROI, and combined ROI. A failed cycle cleans up every account before retrying. `max_failures = 0` retries indefinitely with backoff; a positive value stops after that many consecutive failures.
 
 `market_hours = "auto"` checks the planned entry window, `"strict"` checks both entry and close windows, and `"off"` disables the schedule check. Markets without schedule metadata are treated as continuously tradeable.
+
+`stop_loss_pct = 0.3` (off by default) closes everything once the open loss of any account reaches 30% of the balance it had at the start of the cycle. `position_roi_limit` is measured against the position's notional, so at high leverage an account can be liquidated before it triggers. The stop works only while the bot is running; it is not an order on the exchange.
+
+`reopen_delay = { min = "5m", max = "10m" }` (off by default) applies when a market closed while a position was open. After it reopens, the bot holds for this long, then waits up to 15 more minutes until every exchange quotes a price again, and only then closes. The first minutes after a reopening often have no quotes or very wide ones. All safety checks keep working during the wait.
 
 These checks reduce operational risk, but they cannot guarantee a complete hedge or prevent losses.
 

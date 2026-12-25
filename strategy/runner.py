@@ -249,6 +249,10 @@ def _check_cfg(cfg: TradeConfig, accs: Sequence[TradingClient]):
     if n < 2:
         raise AppError(f"At least 2 accounts are required for trading, got {n}")
 
+    part_opts = cfg.part_delay or cfg.part_size_jitter or cfg.hedge_split_jitter
+    if part_opts and cfg.trade_parts_max < 2:
+        logger.warning("part_delay / part_size_jitter / hedge_split_jitter need trade_parts >= 2")
+
     if cfg.symbols_per_trade > 1 and len(cfg.symbols) != cfg.symbols_per_trade:
         raise AppError(
             f"symbols_per_trade={cfg.symbols_per_trade} requires exactly "
@@ -370,7 +374,7 @@ async def _run_groups(
             stop_event.set()
 
             limit_wait = cfg.limit_wait_budget if cfg.use_limit else 0
-            limit_wait *= cfg.symbols_per_trade * 2 * cfg.trade_parts
+            limit_wait *= cfg.symbols_per_trade * cfg.order_rounds_max
             max_wait = limit_wait + int(cfg.trade_duration.max) + 60
             await utils.gather_cancel(tasks, max_wait)
         finally:
