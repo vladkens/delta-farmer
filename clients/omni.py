@@ -1,6 +1,8 @@
 # delta-farmer | https://github.com/vladkens/delta-farmer
 # Copyright (c) vladkens | MIT License | If it compiles, ship it
 import asyncio
+import json
+import re
 import time
 from collections.abc import Sequence
 from datetime import UTC, datetime
@@ -167,6 +169,39 @@ class OmniCompetitionStatus(BaseModel):
 class OmniTermsStatus(BaseModel):
     required: bool
     signed_at: datetime | None
+
+
+def parse_terms_acknowledgement(source: str) -> list[str]:
+    # The registration section ends the terms array in Omni's Svelte layout.
+    error = "Cannot read the complete VAR acknowledgement from Omni"
+    marker = 'text:"Register for the VAR Airdrop Program"},{text:'
+    if source.count(marker) != 1:
+        raise ApiError(error)
+
+    decoder = json.JSONDecoder()
+    pos = source.index(marker) + len(marker)
+    statements = []
+    try:
+        intro, pos = decoder.raw_decode(source, pos)
+        links = re.compile(r",links:[\w$]+}").match(source, pos)
+        if not links or not isinstance(intro, str) or "VAR Airdrop Program" not in intro:
+            raise ApiError(error)
+        pos = links.end()
+        bullet = ",{bullet:!0,text:"
+        while source.startswith(bullet, pos):
+            text, pos = decoder.raw_decode(source, pos + len(bullet))
+            if not isinstance(text, str) or not text.strip() or not text.isprintable():
+                raise ApiError(error)
+            statements.append(text)
+            if not source.startswith("}", pos):
+                raise ApiError(error)
+            pos += 1
+    except json.JSONDecodeError as e:
+        raise ApiError(error) from e
+
+    if not statements or not source.startswith("];", pos):
+        raise ApiError(error)
+    return statements
 
 
 class OmniSettlementPool(BaseModel):
@@ -930,6 +965,29 @@ class OmniClient:
     async def terms_status(self) -> OmniTermsStatus:
         res = await self._call("GET", "/var_tos/status")
         return OmniTermsStatus(**res)
+
+    async def terms_acknowledgement(self) -> list[str]:
+        # Follow the public build manifest without executing any JavaScript.
+        async def fetch(path: str) -> str:
+            rep = await self._request("GET", f"{APP_URL}/{path}", allow_redirects=False)
+            if rep.status_code != 200:
+                raise ApiError(f"Omni terms page returned HTTP {rep.status_code}")
+            return rep.text
+
+        def find(pattern: str, source: str) -> str:
+            match = re.search(pattern, source)
+            if not match:
+                raise ApiError("Cannot locate the VAR terms in the Omni web app")
+            return match[1]
+
+        page = await fetch("portfolio?tab=positions")
+        entry = find(r"(_app/immutable/entry/app\.[\w-]+\.js)", page)
+        app = await fetch(entry)
+        chunk = find(r'from"\.\./(chunks/[\w-]+\.js)"', app)
+        manifest = await fetch(f"_app/immutable/{chunk}")
+        layout = find(r'"/\(app\)/portfolio":\[\d+,\[(\d+)\]\]', manifest)
+        node = find(rf"_app/immutable/(nodes/{layout}\.[\w-]+\.js)", manifest)
+        return parse_terms_acknowledgement(await fetch(f"_app/immutable/{node}"))
 
     async def terms_message(self) -> tuple[str, str]:
         """The VAR airdrop message to sign, valid for 5 minutes, and its nonce."""

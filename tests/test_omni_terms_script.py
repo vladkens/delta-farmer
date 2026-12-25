@@ -41,6 +41,9 @@ def test_each_account_needs_its_own_consent(cfg, monkeypatch, capsys):
         at = "2026-12-25T00:00:00Z" if acc.name in accepted else None
         return OmniTermsStatus.model_validate({"required": True, "signed_at": at})
 
+    async def acknowledgement(acc):
+        return ["Current statement"]
+
     async def message(acc):
         return acc.address, acc.name
 
@@ -54,6 +57,7 @@ def test_each_account_needs_its_own_consent(cfg, monkeypatch, capsys):
 
     monkeypatch.setattr(OmniClient, "registered", registered)
     monkeypatch.setattr(OmniClient, "terms_status", status)
+    monkeypatch.setattr(OmniClient, "terms_acknowledgement", acknowledgement)
     monkeypatch.setattr(OmniClient, "terms_message", message)
     monkeypatch.setattr(OmniClient, "accept_terms", accept)
     monkeypatch.setattr(omni, "confirm", confirm)

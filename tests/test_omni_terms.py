@@ -5,7 +5,7 @@ from eth_account import Account
 from eth_account.messages import encode_defunct
 
 from apps import omni as app
-from clients.omni import OmniClient, OmniTermsStatus
+from clients.omni import OmniClient, OmniTermsStatus, parse_terms_acknowledgement
 from lib.errors import AppError
 from lib.http import ApiError
 
@@ -32,6 +32,10 @@ def make_client(monkeypatch, message: str | None = None):
     async def registered():
         return True
 
+    async def acknowledgement():
+        return ["Current first statement", "Current second statement"]
+
+    monkeypatch.setattr(acc, "terms_acknowledgement", acknowledgement)
     monkeypatch.setattr(acc, "_call", call)
     monkeypatch.setattr(acc, "registered", registered)
     return acc, text, sent
@@ -45,7 +49,7 @@ def test_nothing_is_signed_without_consent(monkeypatch, capsys):
     out = capsys.readouterr().out
     assert sent == []
     assert text in out
-    assert all(x in out for x in app.TERMS_ACKNOWLEDGEMENT)
+    assert "Current first statement" in out and "Current second statement" in out
 
 
 def test_consent_signs_the_shown_message(monkeypatch):
@@ -76,3 +80,33 @@ def test_account_is_picked_by_number(monkeypatch):
         monkeypatch.setattr("builtins.input", lambda _, x=x: x)
         with pytest.raises(AppError):
             app.pick_account(accs)
+
+
+def test_unavailable_acknowledgement_stops_before_signing(monkeypatch):
+    acc, _, sent = make_client(monkeypatch)
+
+    async def unavailable():
+        raise ApiError("Missing statements")
+
+    monkeypatch.setattr(acc, "terms_acknowledgement", unavailable)
+    monkeypatch.setattr(app, "confirm", lambda _: pytest.fail("unexpected prompt"))
+    with pytest.raises(ApiError, match="Missing statements"):
+        asyncio.run(app.sign_terms(acc))
+    assert not sent
+
+
+def test_read_complete_acknowledgement_only():
+    intro = 'text:"Register for the VAR Airdrop Program"},{text:"VAR Airdrop Program",links:x}'
+    first = ',{bullet:!0,text:"First"}'
+    second = ',{bullet:!0,text:"New \\"statement\\""}'
+    source = intro + first + second + "];"
+    assert parse_terms_acknowledgement(source) == ["First", 'New "statement"']
+    for broken in (
+        "",
+        intro + "];",
+        source[:-3],
+        source + source,
+        source.replace("First", r"\u001b"),
+    ):
+        with pytest.raises(ApiError):
+            parse_terms_acknowledgement(broken)
