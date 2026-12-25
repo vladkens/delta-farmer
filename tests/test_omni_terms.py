@@ -6,6 +6,7 @@ from eth_account.messages import encode_defunct
 
 from apps import omni as app
 from clients.omni import OmniClient, OmniTermsStatus
+from lib.errors import AppError
 from lib.http import ApiError
 
 KEY = "0x" + "11" * 32
@@ -63,3 +64,15 @@ def test_other_messages_are_refused(monkeypatch):
     with pytest.raises(ApiError):
         asyncio.run(app.sign_terms(acc))
     assert sent == []
+
+
+def test_account_is_picked_by_number(monkeypatch):
+    accs = [OmniClient("a", KEY), OmniClient("b", "0x" + "22" * 32)]
+    monkeypatch.setattr("builtins.input", lambda _: "2")
+    assert app.pick_account(accs) is accs[1]
+    assert app.pick_account(accs[:1]) is accs[0]
+
+    for x in ("", "0", "3", "b"):
+        monkeypatch.setattr("builtins.input", lambda _, x=x: x)
+        with pytest.raises(AppError):
+            app.pick_account(accs)

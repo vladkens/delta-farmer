@@ -162,7 +162,7 @@ uv run apps/omni.py close
 | `withdraw [-a NAME] [--full \| -q USD]`      | Omni, Lighter, N1, Pacifica, and RISE | Withdraw toward configured targets or withdraw the full safe balance.            |
 | `useref CODE [-a NAME]`                      | Lighter                              | Apply a referral code to every enabled account or one selected account.           |
 | `competition`                                | Omni                                 | Show the active competition and offer to join eligible accounts.                 |
-| `terms [--sign NAME]`                        | Omni                                 | Show who signed the VAR airdrop terms, or read and sign them with one account.   |
+| `terms [--sign [NAME]]`                      | Omni                                 | Show who signed the VAR airdrop terms, or read and sign them with one account.   |
 | `clean`                                      | All active launchers                 | Delete locally cached exchange history.                                          |
 | `config new`                                 | All active launchers                 | Create a config from `config.example.toml`.                                      |
 | `config encrypt`                             | All active launchers                 | Encrypt private keys and other supported secrets in place.                       |
@@ -488,6 +488,7 @@ Check which accounts have signed the VAR airdrop terms, or sign them with one ac
 
 ```bash
 uv run apps/omni.py terms
+uv run apps/omni.py terms --sign
 uv run apps/omni.py terms --sign ACCOUNT
 ```
 

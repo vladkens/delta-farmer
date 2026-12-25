@@ -162,7 +162,7 @@ uv run apps/omni.py close
 | `withdraw [-a NAME] [--full \| -q USD]`              | Omni, Lighter, N1, Pacifica та RISE  | Вивести кошти до налаштованого залишку або весь безпечно доступний баланс.                       |
 | `useref CODE [-a NAME]`                              | Lighter                              | Застосувати реферальний код до всіх увімкнених акаунтів або до одного вибраного.                 |
 | `competition`                                        | Omni                                 | Показати активне змагання та запропонувати реєстрацію придатних акаунтів.                        |
-| `terms [--sign NAME]`                                | Omni                                 | Показати, де підписано умови дропу VAR, або прочитати й підписати їх одним акаунтом.             |
+| `terms [--sign [NAME]]`                              | Omni                                 | Показати, де підписано умови дропу VAR, або прочитати й підписати їх одним акаунтом.             |
 | `clean`                                              | Усі активні застосунки               | Видалити локальний кеш історії біржі.                                                            |
 | `config new`                                         | Усі активні застосунки               | Створити конфігурацію з `config.example.toml`.                                                   |
 | `config encrypt`                                     | Усі активні застосунки               | Зашифрувати приватні ключі та інші підтримувані секрети безпосередньо у файлі.                   |
@@ -488,6 +488,7 @@ uv run apps/omni.py competition
 
 ```bash
 uv run apps/omni.py terms
+uv run apps/omni.py terms --sign
 uv run apps/omni.py terms --sign ACCOUNT
 ```
 

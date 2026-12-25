@@ -306,7 +306,28 @@ TERMS_ACKNOWLEDGEMENT = (
 
 
 def setup_terms_cli(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--sign", metavar="NAME", help="read and sign the terms with one account")
+    parser.add_argument(
+        "--sign",
+        nargs="?",
+        const="",
+        metavar="NAME",
+        help="read and sign the terms with one account, picked from a list without NAME",
+    )
+
+
+def pick_account(accs: list[OmniClient]) -> OmniClient:
+    if len(accs) == 1:
+        return accs[0]
+
+    for i, acc in enumerate(accs, 1):
+        print(f"{i:>3}  {acc.name}  {short_addr(acc.address)}")
+    try:
+        choice = input("Account number to sign with: ").strip()
+    except EOFError:
+        choice = ""
+    if not choice.isdecimal() or not 1 <= int(choice) <= len(accs):
+        raise AppError("No account selected")
+    return accs[int(choice) - 1]
 
 
 async def print_terms(accs: list[OmniClient]) -> None:
@@ -385,8 +406,9 @@ async def main():
             await print_positions(act_accs)
         case "competition":
             await run_competition(all_accs, auto_join=cli.join)
-        case "terms" if cli.sign:
-            await sign_terms(select_account(all_accs, act_accs, cli.sign)[0])
+        case "terms" if cli.sign is not None:
+            accounts = select_account(all_accs, act_accs, cli.sign or None)
+            await sign_terms(pick_account(accounts))
         case "terms":
             await print_terms(all_accs)
         case "deposit":
