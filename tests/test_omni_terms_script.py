@@ -33,7 +33,7 @@ def test_each_account_needs_its_own_consent(cfg, monkeypatch, capsys):
     cfg.accounts.append(cfg.accounts[2].model_copy(update={"name": "other"}))
     accepted = []
     prompts = []
-    answers = iter([True, False, True])
+    answers = iter([True, True, False, True])
 
     async def registered(acc):
         return True
@@ -69,20 +69,33 @@ def test_each_account_needs_its_own_consent(cfg, monkeypatch, capsys):
 
     monkeypatch.setitem(run.__globals__, "wait_between_accounts", sleep)
     asyncio.run(run(cfg, "sign", None))
-    assert [count for count, _ in waits] == [1, 2]
+    assert [count for count, _ in waits] == [1, 2, 3]
     assert all(120 <= seconds <= 240 for _, seconds in waits)
-    assert len(prompts) == 3
-    assert accepted == ["a", "c"]
+    assert len(prompts) == 4
+    assert accepted == ["a", "off", "c"]
     out = capsys.readouterr().out
-    assert "Wallets: 3/3 | signed: 2, declined: 1 | duplicates: 2" in out
+    assert "Wallets: 4/4 | signed: 3, declined: 1 | duplicates: 2" in out
     assert "Skipping alias: same wallet as a" in out
 
 
-@pytest.mark.parametrize("name", ["off", "unknown"])
-def test_validate_all_names_before_signing(cfg, name, monkeypatch):
-    monkeypatch.setitem(run.__globals__, "sign_terms", lambda _: pytest.fail("unexpected signing"))
-    with pytest.raises(AppError, match=name):
-        asyncio.run(run(cfg, "sign", ["a", name]))
+def test_sign_named_account_disabled_for_trading(cfg, monkeypatch):
+    visited = []
+
+    async def sign(acc, *, auto_sign_after):
+        visited.append(acc.name)
+        return "declined", None
+
+    monkeypatch.setitem(run.__globals__, "sign_terms", sign)
+    asyncio.run(run(cfg, "sign", ["off"]))
+    assert visited == ["off"]
+
+
+def test_validate_all_names_before_signing(cfg, monkeypatch):
+    monkeypatch.setitem(
+        run.__globals__, "sign_terms", lambda *_args, **_kwargs: pytest.fail("unexpected signing")
+    )
+    with pytest.raises(AppError, match="unknown"):
+        asyncio.run(run(cfg, "sign", ["a", "unknown"]))
 
 
 @pytest.mark.parametrize(

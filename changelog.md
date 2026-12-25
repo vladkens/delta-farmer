@@ -1,3 +1,13 @@
+## v0.12.3 – 2026-12-25
+
+### Fixes
+
+- Fixed Omni VAR terms signing for accounts with `enabled = false`. You can now select them by name or from the account list. `sign --all` includes them even when `--auto-sign-after` is set (#16).
+
+**Full Changelog**: https://github.com/vladkens/delta-farmer/compare/v0.12.2...v0.12.3
+
+---
+
 ## v0.12.2 – 2026-12-25
 
 ### Features

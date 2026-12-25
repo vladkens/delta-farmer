@@ -8,7 +8,7 @@
     uv run scripts/omni-terms.py sign --all
     uv run scripts/omni-terms.py sign main mx01 -c configs/omni.toml
 
-With --all, check includes disabled accounts and sign visits enabled accounts only.
+Both check and sign include accounts with enabled = false, by name or with --all.
 Accounts run one at a time with balance_transfer_delay (default 2-4 minutes)
 between live checks. Press Enter to skip the current wait.
 Results are cached for one hour. Use --force to refresh selected wallets.
@@ -77,15 +77,13 @@ async def run(
 
     accounts = {x.name: x for x in cfg.accounts}
     if names is None:
-        names = [x.name for x in cfg.accounts if command == "check" or x.enabled]
+        names = list(accounts)
     if not names:
         raise AppError("No accounts selected")
 
     for name in names:
         if name not in accounts:
             raise AppError(f"Account not found: {name}")
-        if command == "sign" and not accounts[name].enabled:
-            raise AppError(f"Account is disabled: {name}")
 
     wallets: dict[str, str] = {}
     duplicates = 0
