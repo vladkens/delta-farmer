@@ -20,13 +20,11 @@ with multiple wallets. Press y to sign, n to skip, or Ctrl+C to stop.
 
 import argparse
 import asyncio
-import importlib
 import os
 import sys
 import time
 from collections import Counter
 from datetime import datetime
-from typing import Any, cast
 
 from curl_cffi.requests import errors
 from pydantic import ValidationError
@@ -36,7 +34,14 @@ from clients.omni import OmniClient
 from lib.errors import AppError
 from lib.http import ApiError
 from lib.table import AutoTable, Column
-from lib.utils import format_duration, parse_eth_key, pickle_dump, pickle_load, short_addr
+from lib.utils import (
+    countdown,
+    format_duration,
+    parse_eth_key,
+    pickle_dump,
+    pickle_load,
+    short_addr,
+)
 
 CACHE_TTL = 3600
 
@@ -52,38 +57,11 @@ def cached_status(path: str) -> tuple[str, datetime | None] | None:
 
 
 async def wait_between_accounts(seconds: int) -> None:
-    label = f"Waiting {format_duration(seconds)}"
-    if not sys.stdin.isatty():
-        print(label, flush=True)
+    if sys.stdin.isatty():
+        await countdown("Waiting", seconds, "Enter to skip")
+    else:
+        print(f"Waiting {format_duration(seconds)}", flush=True)
         await asyncio.sleep(seconds)
-        return
-
-    print(f"{label} · Enter to skip", end="", flush=True)
-    loop = asyncio.get_running_loop()
-    if sys.platform == "win32":
-        msvcrt = cast(Any, importlib.import_module("msvcrt"))
-
-        deadline = loop.time() + seconds
-        while loop.time() < deadline:
-            if msvcrt.kbhit() and msvcrt.getwch() == "\r":
-                break
-            await asyncio.sleep(0.1)
-        print()
-        return
-
-    ready = asyncio.Event()
-    fd = sys.stdin.fileno()
-    loop.add_reader(fd, ready.set)
-    try:
-        await asyncio.wait_for(ready.wait(), seconds)
-        os.read(fd, 4096)
-    except TimeoutError:
-        termios = cast(Any, importlib.import_module("termios"))
-
-        termios.tcflush(fd, termios.TCIFLUSH)
-        print()
-    finally:
-        loop.remove_reader(fd)
 
 
 async def run(
@@ -92,6 +70,7 @@ async def run(
     names: list[str] | None,
     delay: int | None = None,
     force: bool = False,
+    auto_sign_after: int | None = None,
 ) -> None:
     if key := cfg.captcha_key.get_secret_value():
         os.environ["CAPTCHA_KEY"] = key
@@ -125,7 +104,6 @@ async def run(
         )
     )
     counts: Counter[str] = Counter()
-    action = sign_terms if command == "sign" else check_terms
     queried = False
     try:
         for i, (address, name) in enumerate(wallets.items(), 1):
@@ -147,7 +125,10 @@ async def run(
                 if command == "sign":
                     print(f"[{i}/{len(wallets)}] {name}  {address}")
                 try:
-                    state, at = await action(acc)
+                    if command == "sign":
+                        state, at = await sign_terms(acc, auto_sign_after=auto_sign_after)
+                    else:
+                        state, at = await check_terms(acc)
                 except (AppError, ApiError) as e:
                     print(f"{label}  error · {e}", file=sys.stderr)
                     state, at = "error", None
@@ -179,7 +160,9 @@ async def run(
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+        description=__doc__,
+        allow_abbrev=False,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("command", choices=["check", "sign"])
     parser.add_argument("names", metavar="NAME", nargs="*")
@@ -188,12 +171,23 @@ def main() -> None:
         "--delay", type=int, metavar="SECONDS", help="override balance_transfer_delay"
     )
     parser.add_argument("-f", "--force", action="store_true", help="refresh cached statuses")
+    parser.add_argument(
+        "--auto-sign-after",
+        type=int,
+        metavar="SECONDS",
+        help="sign automatically after 0-299 seconds (0 signs immediately, default: manual)",
+    )
     parser.add_argument("-c", "--config", default="configs/omni.toml")
     args = parser.parse_intermixed_args()
     if args.all == bool(args.names):
         parser.error("specify account names or --all")
     if args.delay is not None and args.delay < 1:
         parser.error("--delay must be at least one second")
+    if args.auto_sign_after is not None:
+        if args.command != "sign" or not 0 <= args.auto_sign_after < 300:
+            parser.error("--auto-sign-after requires sign and 0-299 seconds")
+        if not sys.stdout.isatty():
+            parser.error("Automatic signing requires a visible terminal")
     if args.command == "sign" and not sys.stdin.isatty():
         parser.error("Signing requires an interactive terminal")
 
@@ -205,6 +199,7 @@ def main() -> None:
                 args.names or None,
                 args.delay,
                 args.force,
+                args.auto_sign_after,
             )
         )
     except AppError as e:

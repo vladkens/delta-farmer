@@ -110,3 +110,30 @@ def test_read_complete_acknowledgement_only():
     ):
         with pytest.raises(ApiError):
             parse_terms_acknowledgement(broken)
+
+
+@pytest.mark.parametrize(
+    ("seconds", "key", "approved"),
+    [(60, "n", False), (60, "\n", False), (60, "y", True), (60, None, True), (0, None, True)],
+)
+def test_auto_sign_decision(monkeypatch, seconds, key, approved):
+    acc, _, sent = make_client(monkeypatch)
+    timers = []
+
+    async def countdown(label, delay, hint):
+        timers.append(delay)
+        return key
+
+    monkeypatch.setattr(app, "countdown", countdown)
+    monkeypatch.setattr(app, "validate_auto_sign", lambda *_: None)
+    monkeypatch.setattr(app, "confirm", lambda _: pytest.fail("unexpected manual prompt"))
+    asyncio.run(app.sign_terms(acc, auto_sign_after=seconds))
+    assert timers == ([seconds] if seconds else [])
+    assert len(sent) == int(approved)
+
+
+def test_auto_sign_rejects_unrecognized_terms_without_prompt(monkeypatch):
+    acc, _, sent = make_client(monkeypatch)
+    with pytest.raises(ApiError, match="Review manually"):
+        asyncio.run(app.sign_terms(acc, auto_sign_after=0))
+    assert not sent

@@ -498,6 +498,8 @@ Each wallet appears once in the summary, using the first selected name and proxy
 
 Press Enter to skip a wait. Results are cached for one hour. Use `-f` or `--force` to refresh selected wallets. Before signing, the script always rechecks unsigned wallets.
 
+Signing waits for approval by default. **With `--auto-sign-after 60`, silence for one minute accepts the terms for the current wallet.** Press `n` to skip or `y` to sign now. A value of `0` signs immediately. The script checks the acknowledgement and message format before signing automatically. Pauses between accounts still apply.
+
 ```bash
 uv run scripts/omni-terms.py check ACCOUNT
 uv run scripts/omni-terms.py sign ACCOUNT

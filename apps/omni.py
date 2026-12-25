@@ -10,14 +10,14 @@ from typing import Self
 
 from pydantic import Field, SecretStr, field_validator
 
-from clients.omni import OmniClient, OmniCompetitionStatus, OmniPoint
+from clients.omni import OmniClient, OmniCompetitionStatus, OmniPoint, validate_auto_sign
 from lib.cli import create_cli, run_app, select_account, setup_app
 from lib.crypto import decrypt_value, is_encrypted
 from lib.errors import AppError
 from lib.http import ApiError
 from lib.store import DataStore
 from lib.table import AutoTable, Column, PeriodRow, render_stats
-from lib.utils import ask, confirm, gather_accs, parse_filter, short_addr, to_period_day
+from lib.utils import ask, confirm, countdown, gather_accs, parse_filter, short_addr, to_period_day
 from strategy import load_config
 from strategy.deposit import DepositConfig, run_deposits
 from strategy.runner import close_all, print_positions, run_strategy
@@ -332,7 +332,9 @@ async def print_terms(accs: list[OmniClient]) -> None:
     tbl.print()
 
 
-async def sign_terms(acc: OmniClient) -> tuple[str, datetime | None]:
+async def sign_terms(
+    acc: OmniClient, *, auto_sign_after: int | None = None
+) -> tuple[str, datetime | None]:
     state, at = await check_terms(acc)
     if state == "not registered":
         print(f"{acc.name} is not registered on Omni.")
@@ -347,7 +349,19 @@ async def sign_terms(acc: OmniClient) -> tuple[str, datetime | None]:
     print("By signing you confirm each statement:\n")
     print("\n".join(f"- {x}" for x in statements))
     print(f"\nMessage to sign:\n\n{message}\n")
-    if not confirm(f"Agree and sign with {acc.name} ({short_addr(acc.address)})?"):
+    wallet = f"{acc.name} ({short_addr(acc.address)})"
+    if auto_sign_after is None:
+        approved = confirm(f"Agree and sign with {wallet}?")
+    else:
+        validate_auto_sign(acc.address, statements, message, nonce)
+        approved = True
+        if auto_sign_after:
+            key = await countdown(
+                f"Signing with {wallet} in", auto_sign_after, "y sign now / n skip"
+            )
+            approved = key in (None, "y")
+
+    if not approved:
         print("Not signed.")
         return "declined", None
 
@@ -355,7 +369,7 @@ async def sign_terms(acc: OmniClient) -> tuple[str, datetime | None]:
     at = (await acc.terms_status()).signed_at
     if not at:
         raise AppError(f"Omni did not record the signature of {acc.name}")
-    print(f"Signed with {acc.name}.")
+    print(f"Signed with {wallet}.")
     return "signed", at
 
 

@@ -171,6 +171,37 @@ class OmniTermsStatus(BaseModel):
     signed_at: datetime | None
 
 
+# SHA-256 of the displayed statements and signed paragraph from Omni's VAR registration.
+VAR_TERMS_HASH = "4d3f6ba3349e27b2b46718882c0214a4a38bc091ad8fbccd2b9630b879c375db"
+
+
+def validate_auto_sign(address: str, statements: list[str], message: str, nonce: str) -> None:
+    lines = message.split("\n")
+    if not (
+        len(lines) == 13
+        and lines[:3]
+        == ["omni.variational.io wants you to sign in with your Ethereum account:", address, ""]
+        and utils.sha256("\n".join([*statements, lines[3]])) == VAR_TERMS_HASH
+        and lines[4:9]
+        == [
+            "",
+            f"URI: {API_URL}/var_tos/accept",
+            "Version: 1",
+            "Chain ID: 42161",
+            f"Nonce: {nonce}",
+        ]
+        and re.fullmatch(r"[a-zA-Z0-9]+", nonce)
+        and all(
+            re.fullmatch(rf"{label}: [0-9T:Z.+-]+", line)
+            for label, line in zip(
+                ("Issued At", "Expiration Time", "Not Before"), lines[9:12], strict=True
+            )
+        )
+        and re.fullmatch(r"Request ID: [a-fA-F0-9-]+", lines[12])
+    ):
+        raise ApiError("VAR terms or message changed. Review manually without --auto-sign-after")
+
+
 def parse_terms_acknowledgement(source: str) -> list[str]:
     # The registration section ends the terms array in Omni's Svelte layout.
     error = "Cannot read the complete VAR acknowledgement from Omni"

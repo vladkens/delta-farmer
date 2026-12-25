@@ -184,7 +184,8 @@ def test_sign_rechecks_unsigned_wallets_and_updates_cache(cfg, monkeypatch):
         calls.append(acc.name)
         return ("signed", signed) if acc.name == "a" else ("not signed", None)
 
-    async def sign(acc):
+    async def sign(acc, *, auto_sign_after):
+        assert auto_sign_after is None
         calls.append(acc.name)
         return "signed", signed
 
@@ -223,3 +224,21 @@ def test_errors_are_retried_and_success_expires_after_one_hour(cfg, monkeypatch)
     now += 1
     asyncio.run(run(cfg, "check", ["a"]))
     assert calls == [100, 100, 3700]
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["check", "a", "--auto-sign-after", "60"],
+        ["sign", "a", "--auto-sign-after", "-1"],
+        ["sign", "a", "--auto-sign-after", "300"],
+        ["sign", "a", "--auto", "0"],
+    ],
+)
+def test_auto_sign_options_require_explicit_valid_delay(args, monkeypatch):
+    monkeypatch.setattr("sys.argv", ["omni-terms.py", *args])
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr("sys.stdout.isatty", lambda: True)
+    with pytest.raises(SystemExit) as exc:
+        run.__globals__["main"]()
+    assert exc.value.code == 2
