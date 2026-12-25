@@ -11,7 +11,7 @@ from curl_cffi.requests.session import HttpMethod
 from .logger import logger
 from .utils import pickle_dump, pickle_load
 
-__all__ = ["ApiError", "AsyncHttp", "HttpMethod", "NotFoundError", "parse_proxy"]
+__all__ = ["REQUEST_ERRORS", "ApiError", "AsyncHttp", "HttpMethod", "NotFoundError", "parse_proxy"]
 
 
 class ApiError(Exception):
@@ -31,6 +31,9 @@ class ApiError(Exception):
 
 class NotFoundError(ApiError):
     """Resource not found — expected empty result, not a failure."""
+
+
+REQUEST_ERRORS = (ApiError, errors.CurlError, errors.RequestsError)
 
 
 def _cookies_hash(jar: dict) -> str:

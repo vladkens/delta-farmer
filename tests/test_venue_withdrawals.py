@@ -33,7 +33,7 @@ from clients.n1 import (
     _withdraw_action,
 )
 from clients.pacifica import SOLANA, PacificaClient, SolanaToken
-from clients.rise import RiseWithdrawalPermit, RiseWithdrawalRoute, _bridge_job_state
+from clients.rise import RiseClient, RiseWithdrawalPermit, RiseWithdrawalRoute, _bridge_job_state
 from lib.evm import ARBITRUM, EvmToken
 from lib.http import ApiError
 from lib.models import DurationSec, TimeRange
@@ -123,6 +123,24 @@ def test_rise_permit_signs_the_gross_amount_and_witnesses_the_net():
 )
 def test_rise_bridge_job_reads_like_the_web_history(item, state):
     assert _bridge_job_state(item) == state
+
+
+async def test_rise_wait_survives_a_failed_status_request(monkeypatch):
+    monkeypatch.setattr("clients.rise.WITHDRAWAL_POLL_DELAY", 0)
+    done = {"job_id": "j", "status": "completed", "lz_dst_tx_hash": "0xtx"}
+    client = RiseClient("test", EVM_KEY)
+    client._call = AsyncMock(side_effect=[ApiError("502"), {"items": [done]}])
+    try:
+        assert await client._wait_for_bridge_job("j") == "0xtx"
+    finally:
+        await client.http.close()
+
+
+async def test_pacifica_wait_survives_a_failed_status_request(pacifica, monkeypatch):
+    monkeypatch.setattr("clients.pacifica.WITHDRAWAL_POLL_DELAY", 0)
+    done = {"batch_nonce": 7, "amount": "10", "transaction_id": "tx"}
+    pacifica._call = AsyncMock(side_effect=[ApiError("502"), {"data": [done]}])
+    assert await pacifica._wait_for_withdrawal(7) == "tx"
 
 
 @pytest.fixture
