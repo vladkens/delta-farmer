@@ -496,6 +496,8 @@ For sequential checks or individual y/n prompts, use the script below. Replace A
 
 Each wallet appears once in the summary, using the first selected name and proxy.
 
+Press Enter to skip a wait. Results are cached for one hour. Use `-f` or `--force` to refresh selected wallets. Before signing, the script always rechecks unsigned wallets.
+
 ```bash
 uv run scripts/omni-terms.py check ACCOUNT
 uv run scripts/omni-terms.py sign ACCOUNT

@@ -12,7 +12,8 @@ run = runpy.run_path(str(Path(__file__).parents[1] / "scripts/omni-terms.py"))["
 
 
 @pytest.fixture
-def cfg():
+def cfg(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
     return omni.OmniConfig.model_validate(
         {
             "symbols": ["BTC"],
@@ -66,7 +67,7 @@ def test_each_account_needs_its_own_consent(cfg, monkeypatch, capsys):
     async def sleep(seconds):
         waits.append((len(prompts), seconds))
 
-    monkeypatch.setattr(asyncio, "sleep", sleep)
+    monkeypatch.setitem(run.__globals__, "wait_between_accounts", sleep)
     asyncio.run(run(cfg, "sign", None))
     assert [count for count, _ in waits] == [1, 2]
     assert all(120 <= seconds <= 240 for _, seconds in waits)
@@ -99,7 +100,7 @@ def test_check_waits_only_between_accounts(cfg, names, expected, monkeypatch):
         events.append(seconds)
 
     monkeypatch.setattr(OmniClient, "registered", registered)
-    monkeypatch.setattr(asyncio, "sleep", sleep)
+    monkeypatch.setitem(run.__globals__, "wait_between_accounts", sleep)
     asyncio.run(run(cfg, "check", names, 9))
     assert events == expected
 
@@ -133,7 +134,7 @@ def test_check_counts_errors_separately_and_keeps_first_alias(cfg, monkeypatch, 
 
     monkeypatch.setattr(OmniClient, "registered", registered)
     monkeypatch.setattr(OmniClient, "terms_status", status)
-    monkeypatch.setattr(asyncio, "sleep", sleep)
+    monkeypatch.setitem(run.__globals__, "wait_between_accounts", sleep)
     with pytest.raises(AppError, match="Failed accounts: 1"):
         asyncio.run(run(cfg, "check", ["alias", "off", "a", "b", "c"], 5))
     assert calls == ["alias", 5, "off", 5, "b", 5, "c"]
@@ -143,3 +144,82 @@ def test_check_counts_errors_separately_and_keeps_first_alias(cfg, monkeypatch, 
         "Wallets: 4/4 | signed: 1, not registered: 1, error: 1, not signed: 1 | duplicates: 1"
         in out
     )
+
+
+def test_resume_and_force_refresh(cfg, monkeypatch, capsys):
+    events = []
+
+    async def check(acc):
+        events.append(acc.name)
+        return "not signed", None
+
+    async def wait(seconds):
+        events.append(seconds)
+
+    monkeypatch.setitem(run.__globals__, "check_terms", check)
+    monkeypatch.setitem(run.__globals__, "wait_between_accounts", wait)
+    asyncio.run(run(cfg, "check", ["b"]))
+    events.clear()
+    capsys.readouterr()
+    asyncio.run(run(cfg, "check", ["a", "b", "c"], 7))
+    assert events == ["a", 7, "c"]
+    out = capsys.readouterr().out.splitlines()
+    assert any(line.startswith("[2/3] b ") and line.endswith("not signed (cached)") for line in out)
+    assert any(line.startswith("[3/3] c ") and line.endswith("not signed") for line in out)
+
+    events.clear()
+    asyncio.run(run(cfg, "check", ["a", "b", "c"], 7))
+    assert not events
+    asyncio.run(run(cfg, "check", ["a", "b"], 7, force=True))
+    assert events == ["a", 7, "b"]
+
+
+def test_sign_rechecks_unsigned_wallets_and_updates_cache(cfg, monkeypatch):
+    from datetime import UTC, datetime
+
+    signed = datetime.now(UTC)
+    calls = []
+
+    async def check(acc):
+        calls.append(acc.name)
+        return ("signed", signed) if acc.name == "a" else ("not signed", None)
+
+    async def sign(acc):
+        calls.append(acc.name)
+        return "signed", signed
+
+    async def unexpected_wait(seconds):
+        pytest.fail("Only one live account")
+
+    monkeypatch.setitem(run.__globals__, "check_terms", check)
+    monkeypatch.setitem(run.__globals__, "sign_terms", sign)
+    monkeypatch.setitem(run.__globals__, "wait_between_accounts", unexpected_wait)
+    asyncio.run(run(cfg, "check", ["a"]))
+    asyncio.run(run(cfg, "check", ["b"]))
+    asyncio.run(run(cfg, "sign", ["a", "b"]))
+    asyncio.run(run(cfg, "sign", ["a", "b"]))
+    assert calls == ["a", "b", "b"]
+
+
+def test_errors_are_retried_and_success_expires_after_one_hour(cfg, monkeypatch):
+    from types import SimpleNamespace
+
+    now = 100
+    calls = []
+
+    async def check(acc):
+        calls.append(now)
+        if len(calls) == 1:
+            raise TimeoutError
+        return "not signed", None
+
+    monkeypatch.setitem(run.__globals__, "time", SimpleNamespace(time=lambda: now))
+    monkeypatch.setitem(run.__globals__, "check_terms", check)
+    with pytest.raises(AppError, match="Failed accounts"):
+        asyncio.run(run(cfg, "check", ["a"]))
+    asyncio.run(run(cfg, "check", ["a"]))
+    now += 3599
+    asyncio.run(run(cfg, "check", ["a"]))
+    now += 1
+    asyncio.run(run(cfg, "check", ["a"]))
+    assert calls == [100, 100, 3700]
