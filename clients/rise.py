@@ -19,7 +19,7 @@ from pydantic import AliasChoices, BaseModel, ConfigDict, Field, model_validator
 from lib import utils
 from lib.decorators import bind_log_context, locked, retry, ttl_cache
 from lib.evm import ARBITRUM, EvmNetwork, EvmToken, to_token_units
-from lib.http import ApiError, AsyncHttp, HttpMethod
+from lib.http import REQUEST_ERRORS, ApiError, AsyncHttp, HttpMethod
 from lib.logger import logger
 from lib.models import AccountConfig, OptionalDec
 from strategy import (
@@ -1151,7 +1151,11 @@ class RiseClient:
         url = f"{BRIDGE_API_URL}/v1/bridge/history/{self.address}"
         deadline = time.monotonic() + WITHDRAWAL_TIMEOUT_SEC
         while time.monotonic() < deadline:
-            data = await self._call("GET", url, params={"limit": 20, "offset": 0})
+            try:
+                data = await self._call("GET", url, params={"limit": 20, "offset": 0})
+            except REQUEST_ERRORS as e:
+                logger.warning(f"RISE bridge job {job_id} status unavailable: {e}")
+                data = {}
             item = utils.first([x for x in data.get("items", []) if x.get("job_id") == job_id])
             state = _bridge_job_state(item) if item else "pending"
             if item and state == "delivered":

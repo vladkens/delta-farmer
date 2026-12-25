@@ -13,7 +13,7 @@ from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
 from lib import utils
 from lib.decorators import bind_log_context, retry, ttl_cache
-from lib.http import ApiError, AsyncHttp, HttpMethod
+from lib.http import REQUEST_ERRORS, ApiError, AsyncHttp, HttpMethod
 from lib.logger import logger
 from lib.models import AccountConfig
 from strategy import Order, OrderBook, OrderStatus, Position, ProfileInfo, Side, TradingClient
@@ -464,9 +464,15 @@ class PacificaClient:
     async def _wait_for_withdrawal(self, batch_nonce: int) -> str:
         deadline = time.monotonic() + WITHDRAWAL_TIMEOUT_SEC
         while time.monotonic() < deadline:
-            res = await self._call(
-                "GET", "/account/withdraw/history", params={"account": self.address, "limit": 20}
-            )
+            try:
+                res = await self._call(
+                    "GET",
+                    "/account/withdraw/history",
+                    params={"account": self.address, "limit": 20},
+                )
+            except REQUEST_ERRORS as e:
+                logger.warning(f"Pacifica withdrawal {batch_nonce} status unavailable: {e}")
+                res = {"data": []}
             items = [PacificaWithdrawal.model_validate(x) for x in res["data"]]
             item = utils.first([x for x in items if x.batch_nonce == batch_nonce])
             if item and item.transaction_id:

@@ -24,7 +24,6 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
 from cryptography.hazmat.primitives.hashes import SHA256
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
-from curl_cffi.requests import errors
 from eth_account import Account
 from eth_account.messages import encode_defunct
 from eth_account.signers.local import LocalAccount
@@ -33,7 +32,7 @@ from pydantic import BaseModel
 from lib import utils
 from lib.decorators import bind_log_context, locked, ttl_cache
 from lib.evm import ARBITRUM, to_token_units
-from lib.http import ApiError, AsyncHttp, HttpMethod, NotFoundError
+from lib.http import REQUEST_ERRORS, ApiError, AsyncHttp, HttpMethod, NotFoundError
 from lib.logger import logger
 from lib.models import AccountConfig
 from strategy import Order, OrderBook, OrderStatus, Position, ProfileInfo, Side, TradingClient
@@ -60,7 +59,6 @@ WITHDRAWAL_MIN_RECEIVED = Decimal(3)
 WITHDRAWAL_TIMEOUT_SEC = 2 * 60 * 60
 WITHDRAWAL_POLL_DELAY = 30
 WITHDRAWAL_FAILED = ("cancelled", "needs_review", "submission_uncertain")
-REQUEST_ERRORS = (ApiError, errors.CurlError, errors.RequestsError)
 _POINTS_GENESIS = datetime(2026, 2, 3, tzinfo=UTC)  # week 1 start (Tuesday)
 
 # MARK: Protobuf codec (minimal, hand-rolled for Nord actions)
