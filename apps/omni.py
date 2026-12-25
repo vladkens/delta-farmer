@@ -10,7 +10,7 @@ from typing import Self
 
 from pydantic import Field, SecretStr, field_validator
 
-from clients.omni import OmniClient, OmniCompetitionStatus, OmniPoint, OmniTermsStatus
+from clients.omni import OmniClient, OmniCompetitionStatus, OmniPoint
 from lib.cli import create_cli, run_app, select_account, setup_app
 from lib.crypto import decrypt_value, is_encrypted
 from lib.errors import AppError
@@ -327,33 +327,38 @@ def pick_account(accs: list[OmniClient]) -> OmniClient:
     return accs[int(choice) - 1]
 
 
+async def check_terms(acc: OmniClient) -> tuple[str, datetime | None]:
+    if not await acc.registered():
+        return "not registered", None
+    at = (await acc.terms_status()).signed_at
+    return "signed" if at else "not signed", at
+
+
 async def print_terms(accs: list[OmniClient]) -> None:
-    async def row(acc: OmniClient) -> tuple[str, OmniTermsStatus | None]:
+    async def row(acc: OmniClient) -> tuple[str, datetime | None]:
         try:
-            if not await acc.registered():
-                return "not registered", None
-            status = await acc.terms_status()
+            return await check_terms(acc)
         except ApiError:
             return "error", None
-        return "signed" if status.signed_at else "not signed", status
 
     tbl = AutoTable(
         Column("Account", justify="left"),
         Column("VAR terms", justify="left"),
         Column("Signed at", justify="left"),
     )
-    for acc, (state, status) in zip(accs, await gather_accs(accs, row), strict=True):
-        at = status.signed_at if status else None
+    for acc, (state, at) in zip(accs, await gather_accs(accs, row), strict=True):
         tbl.add_row(acc.name, state, f"{at.astimezone():%Y-%m-%d %H:%M}" if at else None)
     tbl.print()
 
 
-async def sign_terms(acc: OmniClient) -> None:
-    if not await acc.registered():
-        raise AppError(f"{acc.name} is not registered on Omni")
-    if (await acc.terms_status()).signed_at:
+async def sign_terms(acc: OmniClient) -> tuple[str, datetime | None]:
+    state, at = await check_terms(acc)
+    if state == "not registered":
+        print(f"{acc.name} is not registered on Omni.")
+        return state, None
+    if at:
         print(f"{acc.name} has already signed the VAR airdrop terms.")
-        return
+        return "already signed", at
 
     message, nonce = await acc.terms_message()
     print(f"VAR Airdrop Program Terms: {TERMS_URL}\nPrivacy Policy: {PRIVACY_URL}\n")
@@ -362,12 +367,14 @@ async def sign_terms(acc: OmniClient) -> None:
     print(f"\nMessage to sign:\n\n{message}\n")
     if not confirm(f"Agree and sign with {acc.name} ({short_addr(acc.address)})?"):
         print("Not signed.")
-        return
+        return "declined", None
 
     await acc.accept_terms(message, nonce)
-    if not (await acc.terms_status()).signed_at:
+    at = (await acc.terms_status()).signed_at
+    if not at:
         raise AppError(f"Omni did not record the signature of {acc.name}")
     print(f"Signed with {acc.name}.")
+    return "signed", at
 
 
 # MARK: Main
