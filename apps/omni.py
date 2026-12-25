@@ -407,7 +407,7 @@ async def main():
         case "competition":
             await run_competition(all_accs, auto_join=cli.join)
         case "terms" if cli.sign is not None:
-            accounts = select_account(all_accs, act_accs, cli.sign or None)
+            accounts = select_account(all_accs, all_accs, cli.sign or None)
             await sign_terms(pick_account(accounts))
         case "terms":
             await print_terms(all_accs)

@@ -494,7 +494,7 @@ uv run apps/omni.py terms --sign
 uv run apps/omni.py terms --sign ACCOUNT
 ```
 
-For sequential checks or individual y/n prompts, use the script below. Replace ACCOUNT with `--all` to check all accounts or review enabled accounts for signing. Both modes may log in automatically and pause between accounts using `balance_transfer_delay` (2–4 minutes by default). Override the pause with `--delay SECONDS`. [Omni’s terms](https://docs.variational.io/token/airdrop-terms-and-conditions) prohibit registering with multiple wallets.
+For sequential checks or individual y/n prompts, use the script below. Replace ACCOUNT with `--all` to include all accounts in either mode, even those with `enabled = false`. Both modes may log in automatically and pause between accounts using `balance_transfer_delay` (2–4 minutes by default). Override the pause with `--delay SECONDS`. [Omni’s terms](https://docs.variational.io/token/airdrop-terms-and-conditions) prohibit registering with multiple wallets.
 
 Each wallet appears once in the summary, using the first selected name and proxy.
 
