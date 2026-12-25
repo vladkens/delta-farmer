@@ -1,3 +1,25 @@
+## v0.12.2 – 2026-12-25
+
+### Features
+
+- Added `withdraw` to N1, Pacifica and RISE, and to Lighter Core as `withdraw -a NAME@core`; funds go to the account's own wallet (#12).
+- Added `withdraw -q USD` to withdraw a set amount from each selected account, such as a small test before `--full` (#12).
+- Added `scripts/hl-withdraw.py` to withdraw USDC from Hyperliquid to Arbitrum through the API, for wallets its web app refuses as high risk; it shows the plan until you add `--send` (#14).
+- Added `apps/omni.py terms` to show who signed the Omni VAR airdrop terms, or to read and sign them with one account, and `scripts/omni-terms.py` to go through accounts one by one (#13).
+
+### Fixes
+
+- Fixed Lighter withdrawals on Robinhood Chain failing on macOS with a certificate error while waiting for the wallet credit (#12).
+- Fixed `apps/n1.py info` crashing when one account's profile could not be read (#11).
+
+### Maintenance
+
+- Removed `scripts/bigshort-claim.py`, the Big Short airdrop claim script.
+
+**Full Changelog**: https://github.com/vladkens/delta-farmer/compare/v0.12.1...v0.12.2
+
+---
+
 ## v0.12.1 – 2026-11-30
 
 ### Fixes
