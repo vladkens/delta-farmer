@@ -460,6 +460,8 @@ Funds go to the account's own wallet: USDG on Robinhood Chain from Lighter, USDC
 
 The plan accounts for exchange-reported availability and fees. Accounts with open positions or orders are identified before execution; a full withdrawal stops if any selected account is blocked.
 
+To withdraw USDC from Hyperliquid without its web app, for example when it has flagged your wallet, use `uv run scripts/hl-withdraw.py acc1`; it only shows the plan until you add `--send`.
+
 ## Exchange-specific commands
 
 ### Lighter referral codes
