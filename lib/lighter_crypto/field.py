@@ -43,10 +43,6 @@ def fp5_sub(left: Fp5, right: Fp5) -> Fp5:
     return make_fp5(a - b for a, b in zip(left, right))
 
 
-def fp5_neg(value: Fp5) -> Fp5:
-    return make_fp5(-limb for limb in value)
-
-
 def fp5_mul(left: Fp5, right: Fp5) -> Fp5:
     # Fp5 is Fp[X] / (X^5 - 3).
     result = [0] * 5

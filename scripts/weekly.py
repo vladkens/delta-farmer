@@ -625,14 +625,6 @@ def _parse_targets(targets: list[str], exchange: str | None) -> tuple[str | None
 # MARK: Views
 
 
-def _select_label(labels: list[str], week_arg: int) -> str | None:
-    if not labels:
-        return None
-    sorted_lbls = sorted(labels)
-    idx = len(sorted_lbls) - 1 + week_arg  # 0→last, -1→second-to-last
-    return sorted_lbls[idx] if idx >= 0 else None
-
-
 def _available_labels(
     periods: Stats, pts_map: Pts, current_period_fn: Any | None, now: datetime
 ) -> list[str]:
