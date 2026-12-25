@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import importlib
 import json
+import math
 import os
 import pickle
 import random
@@ -21,6 +22,18 @@ from .errors import AppError
 from .logger import logger
 
 ACCOUNTS_CONCURRENCY = max(1, int(os.getenv("DF_ACCOUNTS_CONCURRENCY", "3")))
+
+
+def ask(prompt: str) -> str:
+    """A line typed by the user, empty at end of input."""
+    # asyncio's own SIGINT handler can't interrupt a blocking input()
+    previous_sigint = signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        return input(prompt).strip()
+    except EOFError:
+        return ""
+    finally:
+        signal.signal(signal.SIGINT, previous_sigint)
 
 
 def confirm(label: str) -> bool:
@@ -59,6 +72,56 @@ def confirm(label: str) -> bool:
         return choice == "y"
     finally:
         signal.signal(signal.SIGINT, previous_sigint)
+
+
+async def _read_key() -> str:
+    if sys.platform == "win32":
+        console = cast(Any, importlib.import_module("msvcrt"))
+        while not console.kbhit():
+            await asyncio.sleep(0.05)
+        return console.getwch().lower()
+
+    termios = cast(Any, importlib.import_module("termios"))
+    tty = cast(Any, importlib.import_module("tty"))
+    loop = asyncio.get_running_loop()
+    ready = asyncio.Event()
+    fd = sys.stdin.fileno()
+    settings = termios.tcgetattr(fd)
+    loop.add_reader(fd, ready.set)
+    try:
+        tty.setcbreak(fd)
+        await ready.wait()
+        key = os.read(fd, 1)
+        if not key:
+            raise AppError("Terminal disconnected")
+        return key.decode(errors="replace").lower()
+    finally:
+        loop.remove_reader(fd)
+        termios.tcsetattr(fd, termios.TCSAFLUSH, settings)
+
+
+async def countdown(label: str, seconds: int, hint: str) -> str | None:
+    """Return one key, or None only when the full countdown expires."""
+    if not sys.stdin.isatty():
+        raise AppError("Countdown requires an interactive terminal")
+
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + seconds
+    key = asyncio.create_task(_read_key())
+    try:
+        while (remaining := deadline - loop.time()) > 0:
+            left = math.ceil(remaining)
+            if sys.stdout.isatty() or left == seconds:
+                minutes, secs = divmod(left, 60)
+                print(f"\r{label} {minutes:02}:{secs:02} · {hint}", end="", flush=True)
+            done, _ = await asyncio.wait([key], timeout=remaining - left + 1)
+            if done:
+                return key.result()
+        return key.result() if key.done() else None
+    finally:
+        key.cancel()
+        await asyncio.gather(key, return_exceptions=True)
+        print()
 
 
 async def gather_accs[T, R](

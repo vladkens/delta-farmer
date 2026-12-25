@@ -10,13 +10,14 @@ from typing import Self
 
 from pydantic import Field, SecretStr, field_validator
 
-from clients.omni import OmniClient, OmniCompetitionStatus, OmniPoint
+from clients.omni import OmniClient, OmniCompetitionStatus, OmniPoint, validate_auto_sign
 from lib.cli import create_cli, run_app, select_account, setup_app
 from lib.crypto import decrypt_value, is_encrypted
+from lib.errors import AppError
 from lib.http import ApiError
 from lib.store import DataStore
 from lib.table import AutoTable, Column, PeriodRow, render_stats
-from lib.utils import confirm, gather_accs, parse_filter, short_addr, to_period_day
+from lib.utils import ask, confirm, countdown, gather_accs, parse_filter, short_addr, to_period_day
 from strategy import load_config
 from strategy.deposit import DepositConfig, run_deposits
 from strategy.runner import close_all, print_positions, run_strategy
@@ -279,6 +280,99 @@ async def run_competition(accs: list[OmniClient], *, auto_join: bool = False) ->
     _competition_status_table(rows)
 
 
+# MARK: VAR airdrop terms
+
+TERMS_URL = "https://docs.variational.io/token/airdrop-terms-and-conditions"
+PRIVACY_URL = "https://docs.variational.io/token/airdrop-privacy-policy"
+
+
+def setup_terms_cli(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--sign",
+        nargs="?",
+        const="",
+        metavar="NAME",
+        help="read and sign the terms with one account, picked from a list without NAME",
+    )
+
+
+def pick_account(accs: list[OmniClient]) -> OmniClient:
+    if len(accs) == 1:
+        return accs[0]
+
+    for i, acc in enumerate(accs, 1):
+        print(f"{i:>3}  {acc.name}  {short_addr(acc.address)}")
+    choice = ask("Account number to sign with: ")
+    if not choice.isdecimal() or not 1 <= int(choice) <= len(accs):
+        raise AppError("No account selected")
+    return accs[int(choice) - 1]
+
+
+async def check_terms(acc: OmniClient) -> tuple[str, datetime | None]:
+    if not await acc.registered():
+        return "not registered", None
+    at = (await acc.terms_status()).signed_at
+    return "signed" if at else "not signed", at
+
+
+async def print_terms(accs: list[OmniClient]) -> None:
+    async def row(acc: OmniClient) -> tuple[str, datetime | None]:
+        try:
+            return await check_terms(acc)
+        except ApiError:
+            return "error", None
+
+    tbl = AutoTable(
+        Column("Account", justify="left"),
+        Column("VAR terms", justify="left"),
+        Column("Signed at", justify="left"),
+    )
+    for acc, (state, at) in zip(accs, await gather_accs(accs, row), strict=True):
+        tbl.add_row(acc.name, state, f"{at.astimezone():%Y-%m-%d %H:%M}" if at else None)
+    tbl.print()
+
+
+async def sign_terms(
+    acc: OmniClient, *, auto_sign_after: int | None = None
+) -> tuple[str, datetime | None]:
+    state, at = await check_terms(acc)
+    if state == "not registered":
+        print(f"{acc.name} is not registered on Omni.")
+        return state, None
+    if at:
+        print(f"{acc.name} has already signed the VAR airdrop terms.")
+        return "already signed", at
+
+    statements = await acc.terms_acknowledgement()
+    message, nonce = await acc.terms_message()
+    print(f"VAR Airdrop Program Terms: {TERMS_URL}\nPrivacy Policy: {PRIVACY_URL}\n")
+    print("By signing you confirm each statement:\n")
+    print("\n".join(f"- {x}" for x in statements))
+    print(f"\nMessage to sign:\n\n{message}\n")
+    wallet = f"{acc.name} ({short_addr(acc.address)})"
+    if auto_sign_after is None:
+        approved = confirm(f"Agree and sign with {wallet}?")
+    else:
+        validate_auto_sign(acc.address, statements, message, nonce)
+        approved = True
+        if auto_sign_after:
+            key = await countdown(
+                f"Signing with {wallet} in", auto_sign_after, "y sign now / n skip"
+            )
+            approved = key in (None, "y")
+
+    if not approved:
+        print("Not signed.")
+        return "declined", None
+
+    await acc.accept_terms(message, nonce)
+    at = (await acc.terms_status()).signed_at
+    if not at:
+        raise AppError(f"Omni did not record the signature of {acc.name}")
+    print(f"Signed with {wallet}.")
+    return "signed", at
+
+
 # MARK: Main
 
 
@@ -289,6 +383,7 @@ async def main():
         ["privkey", "captcha_key"],
         custom_commands={
             "competition": setup_competition_cli,
+            "terms": setup_terms_cli,
         },
     )
     cfg = OmniConfig.load(cli.config)
@@ -311,6 +406,11 @@ async def main():
             await print_positions(act_accs)
         case "competition":
             await run_competition(all_accs, auto_join=cli.join)
+        case "terms" if cli.sign is not None:
+            accounts = select_account(all_accs, act_accs, cli.sign or None)
+            await sign_terms(pick_account(accounts))
+        case "terms":
+            await print_terms(all_accs)
         case "deposit":
             accounts = select_account(all_accs, act_accs, cli.account)
             await run_deposits(accounts, cfg)

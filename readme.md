@@ -162,6 +162,7 @@ uv run apps/omni.py close
 | `withdraw [-a NAME] [--full \| -q USD]`      | Omni, Lighter, N1, Pacifica, and RISE | Withdraw toward configured targets or withdraw the full safe balance.            |
 | `useref CODE [-a NAME]`                      | Lighter                              | Apply a referral code to every enabled account or one selected account.           |
 | `competition`                                | Omni                                 | Show the active competition and offer to join eligible accounts.                 |
+| `terms [--sign [NAME]]`                      | Omni                                 | Show who signed the VAR airdrop terms, or read and sign them with one account.   |
 | `clean`                                      | All active launchers                 | Delete locally cached exchange history.                                          |
 | `config new`                                 | All active launchers                 | Create a config from `config.example.toml`.                                      |
 | `config encrypt`                             | All active launchers                 | Encrypt private keys and other supported secrets in place.                       |
@@ -480,6 +481,29 @@ uv run apps/omni.py competition
 ```
 
 Omni handles Cloudflare challenges through the shared solver by default. To use a personal [Astrum](https://solver.astrum.foundation/) account, add `captcha_key = "your-key"` to the Omni config and encrypt it, or set `CAPTCHA_KEY` in the environment.
+
+### Omni airdrop terms
+
+Check which accounts have signed the VAR airdrop terms, or sign them with one account. The command shows the statements Omni asks you to confirm and signs only after you agree; read the terms first:
+
+```bash
+uv run apps/omni.py terms
+uv run apps/omni.py terms --sign
+uv run apps/omni.py terms --sign ACCOUNT
+```
+
+For sequential checks or individual y/n prompts, use the script below. Replace ACCOUNT with `--all` to check all accounts or review enabled accounts for signing. Both modes may log in automatically and pause between accounts using `balance_transfer_delay` (2–4 minutes by default). Override the pause with `--delay SECONDS`. [Omni’s terms](https://docs.variational.io/token/airdrop-terms-and-conditions) prohibit registering with multiple wallets.
+
+Each wallet appears once in the summary, using the first selected name and proxy.
+
+Press Enter to skip a wait. Results are cached for one hour. Use `-f` or `--force` to refresh selected wallets. Before signing, the script always rechecks unsigned wallets.
+
+Signing waits for approval by default. **With `--auto-sign-after 60`, silence for one minute accepts the terms for the current wallet.** Press `n` to skip or `y` to sign now. A value of `0` signs immediately. The script checks the acknowledgement and message format before signing automatically. Pauses between accounts still apply.
+
+```bash
+uv run scripts/omni-terms.py check ACCOUNT
+uv run scripts/omni-terms.py sign ACCOUNT
+```
 
 ## Reports and logs
 
