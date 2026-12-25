@@ -1,5 +1,6 @@
 # delta-farmer | https://github.com/vladkens/delta-farmer
 # Copyright (c) vladkens | MIT License
+# Wallet deduplication and status summary inspired by https://github.com/DontFoldBB/omni-signed
 """Check Omni VAR airdrop terms or review each account separately.
 
     uv run scripts/omni-terms.py check main
