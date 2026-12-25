@@ -1,0 +1,65 @@
+import asyncio
+
+import pytest
+from eth_account import Account
+from eth_account.messages import encode_defunct
+
+from apps import omni as app
+from clients.omni import OmniClient, OmniTermsStatus
+from lib.http import ApiError
+
+KEY = "0x" + "11" * 32
+SIGNED = OmniTermsStatus.model_validate({"required": True, "signed_at": "2026-12-25T00:00:00Z"})
+UNSIGNED = OmniTermsStatus(required=True, signed_at=None)
+
+
+def make_client(monkeypatch, message: str | None = None):
+    acc = OmniClient("main", KEY)
+    text = message or (
+        f"omni.variational.io wants you to sign in with your Ethereum account:\n{acc.address}\n\n"
+        "you agree to the VAR Airdrop Program Terms and Conditions"
+    )
+    sent = []
+
+    async def call(method, path, **kwargs):
+        if path == "/var_tos/accept":
+            sent.append(kwargs["json"])
+        if path == "/var_tos/status":
+            return (SIGNED if sent else UNSIGNED).model_dump()
+        return {"message": text, "nonce": "n1"}
+
+    async def registered():
+        return True
+
+    monkeypatch.setattr(acc, "_call", call)
+    monkeypatch.setattr(acc, "registered", registered)
+    return acc, text, sent
+
+
+def test_nothing_is_signed_without_consent(monkeypatch, capsys):
+    acc, text, sent = make_client(monkeypatch)
+    monkeypatch.setattr(app, "confirm", lambda _: False)
+    asyncio.run(app.sign_terms(acc))
+
+    out = capsys.readouterr().out
+    assert sent == []
+    assert text in out
+    assert all(x in out for x in app.TERMS_ACKNOWLEDGEMENT)
+
+
+def test_consent_signs_the_shown_message(monkeypatch):
+    acc, text, sent = make_client(monkeypatch)
+    monkeypatch.setattr(app, "confirm", lambda _: True)
+    asyncio.run(app.sign_terms(acc))
+
+    assert [x["nonce"] for x in sent] == ["n1"]
+    msg = encode_defunct(text=text)
+    assert Account.recover_message(msg, signature=sent[0]["signature"]) == acc.address
+
+
+def test_other_messages_are_refused(monkeypatch):
+    acc, _, sent = make_client(monkeypatch, "Transfer everything")
+    monkeypatch.setattr(app, "confirm", lambda _: True)
+    with pytest.raises(ApiError):
+        asyncio.run(app.sign_terms(acc))
+    assert sent == []

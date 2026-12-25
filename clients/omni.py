@@ -164,6 +164,11 @@ class OmniCompetitionStatus(BaseModel):
     user: OmniCompetitionUser | None = None
 
 
+class OmniTermsStatus(BaseModel):
+    required: bool
+    signed_at: datetime | None
+
+
 class OmniSettlementPool(BaseModel):
     id: str
     pool_address: str
@@ -921,6 +926,26 @@ class OmniClient:
 
     async def competition_opt_in(self) -> None:
         await self._call("POST", "/competition/opt_in")
+
+    async def terms_status(self) -> OmniTermsStatus:
+        res = await self._call("GET", "/var_tos/status")
+        return OmniTermsStatus(**res)
+
+    async def terms_message(self) -> tuple[str, str]:
+        """The VAR airdrop message to sign, valid for 5 minutes, and its nonce."""
+        res = await self._call("POST", "/var_tos/generate_signing_data")
+        message, nonce = res.get("message") or "", res.get("nonce")
+        is_terms = message.startswith("omni.variational.io wants you to") and (
+            "VAR Airdrop Program Terms and Conditions" in message
+        )
+        if not is_terms or self.address not in message or not nonce:
+            raise ApiError("Unexpected VAR terms signing data")
+        return message, nonce
+
+    async def accept_terms(self, message: str, nonce: str) -> None:
+        sig = self.account.sign_message(encode_defunct(text=message)).signature
+        pld = {"nonce": nonce, "signature": "0x" + bytes(sig).hex()}
+        await self._call("POST", "/var_tos/accept", json=pld)
 
     async def profile(self) -> OmniProfileInfo:
         # Omni have Cloudflare protection, so do it one by one to avoid triggering anti-bot

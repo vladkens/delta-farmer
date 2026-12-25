@@ -10,9 +10,10 @@ from typing import Self
 
 from pydantic import Field, SecretStr, field_validator
 
-from clients.omni import OmniClient, OmniCompetitionStatus, OmniPoint
+from clients.omni import OmniClient, OmniCompetitionStatus, OmniPoint, OmniTermsStatus
 from lib.cli import create_cli, run_app, select_account, setup_app
 from lib.crypto import decrypt_value, is_encrypted
+from lib.errors import AppError
 from lib.http import ApiError
 from lib.store import DataStore
 from lib.table import AutoTable, Column, PeriodRow, render_stats
@@ -279,6 +280,78 @@ async def run_competition(accs: list[OmniClient], *, auto_join: bool = False) ->
     _competition_status_table(rows)
 
 
+# MARK: VAR airdrop terms
+
+TERMS_URL = "https://docs.variational.io/token/airdrop-terms-and-conditions"
+PRIVACY_URL = "https://docs.variational.io/token/airdrop-privacy-policy"
+
+# The acknowledgement Omni shows before signing, word for word: the signed message refers to it.
+TERMS_ACKNOWLEDGEMENT = (
+    "I have read, understood and agreed to (i) the Airdrop Terms, including the binding "
+    "individual arbitration and class action waiver; and (ii) the Privacy Policy.",
+    "I am 18 or older, I am not a Prohibited Person (including a U.S. person or Canadian person) "
+    "and I am not located in, resident in or a citizen of any Restricted Jurisdiction (each as "
+    "defined in the Airdrop Terms). I am registering only for myself (or, if I am registering on "
+    "behalf of an entity, I am authorised to bind that entity to the Airdrop Terms), and I will "
+    "not use a VPN or other means to hide my location, or use multiple wallets, to register.",
+    "I have read and accepted the risks described in the Airdrop Terms. I understand that $VAR "
+    "tokens (the “Tokens”) are not an investment, may lose all their value and may not be "
+    "tradable, and that any Tokens will only be delivered to the wallet I register with.",
+    "I understand that I must register by the Registration Deadline (as set out in the Airdrop "
+    "Terms), failing which I will forfeit any allocation. Additionally, I understand and "
+    "acknowledge that I may be required to complete an identity verification (KYC) process, "
+    "failing which I will not receive any Tokens, and that I am responsible for my own taxes and "
+    "wallet security.",
+)
+
+
+def setup_terms_cli(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--sign", metavar="NAME", help="read and sign the terms with one account")
+
+
+async def print_terms(accs: list[OmniClient]) -> None:
+    async def row(acc: OmniClient) -> tuple[str, OmniTermsStatus | None]:
+        try:
+            if not await acc.registered():
+                return "not registered", None
+            status = await acc.terms_status()
+        except ApiError:
+            return "error", None
+        return "signed" if status.signed_at else "not signed", status
+
+    tbl = AutoTable(
+        Column("Account", justify="left"),
+        Column("VAR terms", justify="left"),
+        Column("Signed at", justify="left"),
+    )
+    for acc, (state, status) in zip(accs, await gather_accs(accs, row), strict=True):
+        at = status.signed_at if status else None
+        tbl.add_row(acc.name, state, f"{at.astimezone():%Y-%m-%d %H:%M}" if at else None)
+    tbl.print()
+
+
+async def sign_terms(acc: OmniClient) -> None:
+    if not await acc.registered():
+        raise AppError(f"{acc.name} is not registered on Omni")
+    if (await acc.terms_status()).signed_at:
+        print(f"{acc.name} has already signed the VAR airdrop terms.")
+        return
+
+    message, nonce = await acc.terms_message()
+    print(f"VAR Airdrop Program Terms: {TERMS_URL}\nPrivacy Policy: {PRIVACY_URL}\n")
+    print("By signing you confirm each statement:\n")
+    print("\n".join(f"- {x}" for x in TERMS_ACKNOWLEDGEMENT))
+    print(f"\nMessage to sign:\n\n{message}\n")
+    if not confirm(f"Agree and sign with {acc.name} ({short_addr(acc.address)})?"):
+        print("Not signed.")
+        return
+
+    await acc.accept_terms(message, nonce)
+    if not (await acc.terms_status()).signed_at:
+        raise AppError(f"Omni did not record the signature of {acc.name}")
+    print(f"Signed with {acc.name}.")
+
+
 # MARK: Main
 
 
@@ -289,6 +362,7 @@ async def main():
         ["privkey", "captcha_key"],
         custom_commands={
             "competition": setup_competition_cli,
+            "terms": setup_terms_cli,
         },
     )
     cfg = OmniConfig.load(cli.config)
@@ -311,6 +385,10 @@ async def main():
             await print_positions(act_accs)
         case "competition":
             await run_competition(all_accs, auto_join=cli.join)
+        case "terms" if cli.sign:
+            await sign_terms(select_account(all_accs, act_accs, cli.sign)[0])
+        case "terms":
+            await print_terms(all_accs)
         case "deposit":
             accounts = select_account(all_accs, act_accs, cli.account)
             await run_deposits(accounts, cfg)

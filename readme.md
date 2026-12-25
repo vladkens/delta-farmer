@@ -162,6 +162,7 @@ uv run apps/omni.py close
 | `withdraw [-a NAME] [--full \| -q USD]`      | Omni, Lighter, N1, Pacifica, and RISE | Withdraw toward configured targets or withdraw the full safe balance.            |
 | `useref CODE [-a NAME]`                      | Lighter                              | Apply a referral code to every enabled account or one selected account.           |
 | `competition`                                | Omni                                 | Show the active competition and offer to join eligible accounts.                 |
+| `terms [--sign NAME]`                        | Omni                                 | Show who signed the VAR airdrop terms, or read and sign them with one account.   |
 | `clean`                                      | All active launchers                 | Delete locally cached exchange history.                                          |
 | `config new`                                 | All active launchers                 | Create a config from `config.example.toml`.                                      |
 | `config encrypt`                             | All active launchers                 | Encrypt private keys and other supported secrets in place.                       |
@@ -480,6 +481,15 @@ uv run apps/omni.py competition
 ```
 
 Omni handles Cloudflare challenges through the shared solver by default. To use a personal [Astrum](https://solver.astrum.foundation/) account, add `captcha_key = "your-key"` to the Omni config and encrypt it, or set `CAPTCHA_KEY` in the environment.
+
+### Omni airdrop terms
+
+Check which accounts have signed the VAR airdrop terms, or sign them with one account. The command shows the statements Omni asks you to confirm and signs only after you agree; read the terms first:
+
+```bash
+uv run apps/omni.py terms
+uv run apps/omni.py terms --sign ACCOUNT
+```
 
 ## Reports and logs
 
