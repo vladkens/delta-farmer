@@ -11,8 +11,10 @@ from typing import Literal, Protocol, runtime_checkable
 
 from pydantic import BaseModel, Field, ValidationError, model_validator
 
-from lib.models import AccountConfig, DurationSec, SizeRange, TgConfig, TimeRange
+from lib.models import AccountConfig, DurationSec, Range, SizeRange, TgConfig, TimeRange
 from lib.utils import round_to_tick_size
+
+MAX_SPLIT_PARTS = 20  # most entry or exit parts, also when max_order_usd asks for more
 
 # MARK: Trading types
 
@@ -206,13 +208,30 @@ class TradeConfig(BaseModel):
     trade_size_pct: float | None = Field(None, ge=0.01, le=1.0)
     trade_duration: TimeRange
     trade_cooldown: TimeRange
-    trade_parts: int = Field(1, ge=1, le=10)  # enter and exit in this many equal parts
+    # Enter (and exit) in this many parts: 4, or { min = 4, max = 7 } drawn anew every cycle.
+    trade_parts: int | Range[int] = 1
     hedge_delay: TimeRange | None = None  # pause between the lead and its hedges on entry
+    part_delay: TimeRange | None = None  # pause between entry parts, positions monitored meanwhile
+    part_size_jitter: float = Field(0.0, ge=0, le=0.9)  # entry parts differ by up to ±this share
+    hedge_split_jitter: float = Field(0.0, ge=0, le=0.9)  # per-part hedge split varies by ±this
+    # Exit in parts with fresh random sizes: None = as many parts as were opened, jitter as entry.
+    # A range ({ min = 4, max = 7 }) draws a new count every cycle.
+    exit_parts: int | Range[int] | None = None
+    exit_size_jitter: float | None = Field(None, ge=0, le=0.9)
+    exit_part_delay: TimeRange | None = None  # pause between exit parts, monitored meanwhile
+    # No single order (entry or exit part, any leg) above this USD notional: adds parts if needed.
+    max_order_usd: float | None = Field(None, gt=0)
     trade_heartbeat: DurationSec = DurationSec("15s")
+    # Liquidation guard: close everything once any account's open loss reaches this share of the
+    # balance it had at cycle start. Checked every trade_heartbeat, between entries too.
+    stop_loss_pct: float | None = Field(None, gt=0, lt=1)
     position_roi_limit: float = Field(0.8, gt=0, lt=1)
     combined_roi_limit: float = Field(0.1, gt=0, lt=1)
     max_failures: int = Field(0, ge=0)  # 0 = infinite retries
     market_hours: MarketHoursMode = MarketHoursMode.AUTO
+    # After a market closure keep holding this long past the reopening before closing: the first
+    # minutes have no quotes or wide ones. The stop-loss works meanwhile. None = close at once.
+    reopen_delay: TimeRange | None = None
     use_limit: bool = False
     limit_wait: DurationSec = DurationSec("90s")
     limit_wait_retries: int = Field(99, ge=0)
@@ -238,6 +257,41 @@ class TradeConfig(BaseModel):
                 # warnings.warn("`first_as_main` is deprecated, use `first_as_prime` instead`)
                 values["first_as_prime"] = values.pop("first_as_main")
         return values
+
+    @model_validator(mode="after")
+    def _parts_bounds(self):
+        for name, hi in (("trade_parts", 10), ("exit_parts", MAX_SPLIT_PARTS)):
+            v = getattr(self, name)
+            bounds = () if v is None else (v.min, v.max) if isinstance(v, Range) else (v,)
+            if any(not isinstance(x, int) or not 1 <= x <= hi for x in bounds):
+                raise ValueError(f"{name} must be whole numbers within 1..{hi}")
+        return self
+
+    @property
+    def trade_parts_max(self) -> int:
+        """Most entry parts a cycle can draw: for time windows and safety budgets."""
+        p = self.trade_parts
+        return p.max if isinstance(p, Range) else p
+
+    def sample_trade_parts(self) -> int:
+        p = self.trade_parts
+        return int(p.sample()) if isinstance(p, Range) else p
+
+    @property
+    def exit_parts_max(self) -> int | None:
+        p = self.exit_parts
+        return p.max if isinstance(p, Range) else p
+
+    @property
+    def order_rounds_max(self) -> int:
+        """Most entry plus exit rounds a cycle can send: how long a stop may wait for limits."""
+        if self.max_order_usd is not None:
+            return 2 * MAX_SPLIT_PARTS
+        return self.trade_parts_max + (self.exit_parts_max or self.trade_parts_max)
+
+    def sample_exit_parts(self) -> int | None:
+        p = self.exit_parts
+        return int(p.sample()) if isinstance(p, Range) else p
 
     @model_validator(mode="after")
     def _hedge_pairs_stay_together(self):

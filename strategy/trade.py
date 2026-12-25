@@ -129,6 +129,26 @@ def smallest_leg_usd(total_usd: Decimal, symbols_per_trade: int, accounts: int) 
     return per_symbol * Decimal("0.5") / max(accounts - 1, 1)
 
 
+def _fill_to_sum(
+    want: Sequence[float], lo: Sequence[int], hi: Sequence[int], total: int
+) -> list[int]:
+    """Integers within [lo, hi] close to `want` that sum exactly to `total`."""
+    if not sum(lo) <= total <= sum(hi):
+        raise ValueError(f"cannot fit {total} into bounds {list(lo)}..{list(hi)}")
+
+    out = [min(max(round(w), a), b) for w, a, b in zip(want, lo, hi)]
+    idx = list(range(len(out)))
+    while (diff := total - sum(out)) != 0:
+        step = 1 if diff > 0 else -1
+        # Move the cell that is furthest from its wish in the needed direction, randomly on ties.
+        movable = [i for i in idx if lo[i] <= out[i] + step <= hi[i]]
+        random.shuffle(movable)
+        i = max(movable, key=lambda j: (want[j] - out[j]) * step)
+        room = (hi[i] - out[i]) if step > 0 else (out[i] - lo[i])
+        out[i] += step * min(abs(diff), room)
+    return out
+
+
 async def plan_delta_trades(
     accounts: Sequence[TradingClient],
     symbols: Sequence[str],
@@ -140,6 +160,7 @@ async def plan_delta_trades(
     pairs = find_safe_pair(balances, float(total_size_usd), leverage)
     if pairs is None:
         return None
+    bal_map = {name: Decimal(str(bal)) for name, bal in balances}
 
     lead_side: Side = random.choice(["bid", "ask"])
     total_size = Decimal(sum(size for _, size in pairs))
@@ -169,7 +190,14 @@ async def plan_delta_trades(
             if long_exchange is not None:
                 side = "bid" if client.exchange == long_exchange else "ask"
 
-            legs.append(DeltaLeg(client=client, side=side, size_usd=Decimal(str(size)) * ratio))
+            legs.append(
+                DeltaLeg(
+                    client=client,
+                    side=side,
+                    size_usd=Decimal(str(size)) * ratio,
+                    balance=bal_map.get(name, Decimal(0)),
+                )
+            )
 
         trades.append(DeltaTrade(symbol=symbol, lead=legs[0], rest=legs[1:]))
 
@@ -185,6 +213,7 @@ class DeltaLeg:
     side: Side
     size_usd: Decimal
     qty: Decimal = Decimal(0)
+    balance: Decimal = Decimal(0)  # account balance at cycle start, for the stop-loss
 
 
 @dataclass
@@ -199,6 +228,12 @@ class DeltaTradeSummary:
     has_size_drift: bool
     roi_breach: bool
     healthy: bool
+    leg_pnls: dict[str, Decimal] = field(default_factory=dict)  # account name → open P/L
+
+    @property
+    def only_size_drift(self) -> bool:
+        """Every leg is open and within its ROI limit; only a size is off, maybe a late read."""
+        return self.has_size_drift and not self.roi_breach and self.open_leg_count == self.leg_count
 
     @property
     def close_reason(self) -> str:
@@ -237,8 +272,16 @@ class DeltaTrade:
                 f"({bid} bid vs {ask} ask)"
             )
 
-    def split(self, parts: int) -> list["DeltaTrade"]:
-        """Plan equal entry parts. Each part's lead equals its hedges, so every part is neutral."""
+    def split(
+        self, parts: int, size_jitter: float = 0.0, hedge_jitter: float = 0.0
+    ) -> list["DeltaTrade"]:
+        """Plan entry parts. Each part's lead equals its hedges, so every part is neutral.
+
+        Without jitter the parts are equal. `size_jitter` makes the parts differ in size (±share
+        of an even part), `hedge_jitter` changes how the hedges share each part, while every
+        hedge still ends up with exactly its planned total, so margins sized for the whole trade
+        still hold after the last part.
+        """
         self.check_plan()  # also for one part: an unbalanced basket must never reach an order
 
         # Each part's lead is built as the sum of that part's hedges, which is neutral only while
@@ -255,9 +298,12 @@ class DeltaTrade:
             return [self]
 
         def part(leg: DeltaLeg, qty: Decimal) -> DeltaLeg:
-            return DeltaLeg(leg.client, leg.side, leg.size_usd * qty / leg.qty, qty)
+            return DeltaLeg(leg.client, leg.side, leg.size_usd * qty / leg.qty, qty, leg.balance)
 
-        rest_parts = [split_qty(leg.qty, self.lot_size, parts) for leg in self.rest]
+        if size_jitter or hedge_jitter:
+            rest_parts = self._jittered_parts(parts, size_jitter, hedge_jitter)
+        else:
+            rest_parts = [split_qty(leg.qty, self.lot_size, parts) for leg in self.rest]
         out: list[DeltaTrade] = []
         for i in range(parts):
             qtys = [qty[i] for qty in rest_parts]
@@ -269,6 +315,54 @@ class DeltaTrade:
             out.append(DeltaTrade(self.symbol, lead, rest, self.lot_size))
 
         return out
+
+    def _jittered_parts(
+        self, parts: int, size_jitter: float, hedge_jitter: float
+    ) -> list[list[Decimal]]:
+        """Per-hedge qty for every part: [hedge][part], in lots, each cell at least one lot.
+
+        Row sums (part sizes) are drawn with `size_jitter`; each part is shared between hedges
+        in proportion to what they still have to open, jittered by `hedge_jitter`. The last part
+        takes exactly what is left, so every hedge's column sums to its planned qty.
+        """
+        lot = self.lot_size
+        cols: list[int] = []
+        for leg in self.rest:
+            units = leg.qty / lot
+            if units != units.to_integral_value():
+                raise ValueError(f"qty {leg.qty} is not a multiple of lot {lot}")
+            cols.append(int(units))
+
+        n = len(cols)
+        total = sum(cols)
+        if min(cols) < parts or total < parts * n:
+            raise PartsTooSmall(f"{self.symbol}: size is too small for {parts} parts")
+
+        # Part sizes: random weights, each part big enough to give every hedge one lot.
+        weights = [random.uniform(1 - size_jitter, 1 + size_jitter) for _ in range(parts)]
+        want = [total * w / sum(weights) for w in weights]
+        rows = _fill_to_sum(want, [n] * parts, [total] * parts, total)
+
+        left = list(cols)
+        cells: list[list[int]] = []
+        for i, row in enumerate(rows):
+            later = parts - 1 - i
+            if later == 0:
+                cells.append(left)
+                break
+            # Leave every hedge at least one lot for each later part.
+            lo, hi = [1] * n, [c - later for c in left]
+            mult = [random.uniform(1 - hedge_jitter, 1 + hedge_jitter) for _ in range(n)]
+            share = [c * m for c, m in zip(left, mult)]
+            want_row = [row * s / sum(share) for s in share]
+            # Keep the row feasible for the rows after it (they also need n lots each).
+            row = min(max(row, sum(lo)), sum(hi))
+            got = _fill_to_sum(want_row, lo, hi, row)
+            cells.append(got)
+            left = [c - g for c, g in zip(left, got)]
+            rows[i] = row
+
+        return [[lot * cells[i][j] for i in range(parts)] for j in range(n)]
 
     def keep(self, parts: list["DeltaTrade"]) -> None:
         """Shrink the trade to the parts actually opened, so monitoring checks the real size."""
@@ -420,8 +514,21 @@ class DeltaTrade:
         await asyncio.gather(*[_close(leg) for leg in legs])
         # todo: report closed log with spread info
 
-    async def reduce(self, cfg: TradeConfig, remaining: int, use_limit=False) -> None:
-        """Close 1/remaining of each leg's position; a final close() takes the exact rest."""
+    async def reduce(
+        self,
+        cfg: TradeConfig,
+        remaining: int,
+        use_limit=False,
+        share: tuple[Decimal, Decimal] | None = None,
+    ) -> None:
+        """Close 1/remaining of each leg's position; a final close() takes the exact rest.
+
+        With `share=(w, rest)` close w/rest of each leg's current position instead: every leg
+        sells the same fraction, so the basket stays as neutral as it was.
+
+        Each leg's planned qty then becomes what must be left after its order, so monitoring
+        between exit parts needs no read from the venue, whose answer may lag the fill.
+        """
 
         # Legs on several exchanges opened on the basket step and reduce on it too: a finer-lot
         # leg rounding on its own lot would leave the pair directional.
@@ -432,8 +539,11 @@ class DeltaTrade:
                 lot = self.lot_size
             else:
                 lot = await leg.client.get_lot_size(self.symbol)
+            left = Decimal(0)
             for pos in await self._positions(leg.client):
-                qty = round_to_tick_size(pos.size / remaining, lot)
+                left += pos.size
+                part = pos.size * share[0] / share[1] if share else pos.size / remaining
+                qty = round_to_tick_size(part, lot)
                 if qty <= 0:
                     continue
 
@@ -448,8 +558,13 @@ class DeltaTrade:
                 else:
                     await leg.client.market_order(self.symbol, side, qty, reduce_only=True)
 
+                left -= qty
                 log = logger.bind(account=leg.client.name)
                 log.debug(f"Reduced {qty} {self.symbol} of {pos.size}")
+
+            if share and leg.qty:
+                leg.size_usd = leg.size_usd * left / leg.qty
+                leg.qty = left
 
         if use_limit:
             await _reduce(self.lead, limit=True)
@@ -480,7 +595,9 @@ class DeltaTrade:
             )
             return pnl, entry_cost, roi, drift
 
-        data = [d for d in await asyncio.gather(*[leg_data(leg) for leg in self.legs]) if d]
+        raw = await asyncio.gather(*[leg_data(leg) for leg in self.legs])
+        leg_pnls = {leg.client.name: d[0] for leg, d in zip(self.legs, raw) if d}
+        data = [d for d in raw if d]
         total_pnl = sum((d[0] for d in data), Decimal(0))
         total_entry_cost = sum((d[1] for d in data), Decimal(0))
         max_abs_roi = max((abs(d[2]) for d in data), default=Decimal(0))
@@ -498,4 +615,5 @@ class DeltaTrade:
             has_size_drift=has_drift,
             roi_breach=roi_breach,
             healthy=len(data) == len(self.legs) and not has_drift and not roi_breach,
+            leg_pnls=leg_pnls,
         )

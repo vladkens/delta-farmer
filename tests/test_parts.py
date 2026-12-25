@@ -1269,3 +1269,221 @@ async def test_omni_without_sessions_trades_around_the_clock():
     at = datetime(2026, 10, 20, 21, 30, tzinfo=UTC)
 
     assert await omni_with(asset).is_symbol_tradeable("BTC", at) is True
+
+
+# MARK: Reopening after a closure
+
+
+def reopening(monkeypatch, *, quotes_from: float = 0.0, closed=(1000.5, 1030.0), **cfg):
+    """A hold whose end falls into a market closure, on a fake clock."""
+    accounts, trade, net = basket("1.00")
+    strategy = strategy_for(accounts, [trade], monkeypatch, trade_heartbeat=5, **cfg)
+    clock = SimpleNamespace(now=1000.0)
+
+    async def sleep(sec: float) -> None:
+        clock.now += sec
+        for acc in accounts:
+            acc.market_open = not closed[0] <= clock.now < closed[1]
+
+    async def get_bbo(symbol: str):
+        if clock.now < quotes_from:
+            raise ApiError("Unable to provide a quote for this market right now")
+        return Decimal("99.99"), Decimal("100.01")
+
+    for acc in accounts:
+        acc.get_bbo = get_bbo
+
+    monkeypatch.setattr("strategy.cycle.time", SimpleNamespace(time=lambda: clock.now))
+    monkeypatch.setattr("strategy.cycle.asyncio.sleep", sleep)
+    return accounts, trade, strategy, clock
+
+
+async def opened(trade, strategy):
+    await trade.load_qtys()
+    await trade.open(strategy.cfg)
+
+
+async def test_reopen_delay_holds_past_the_reopening(monkeypatch):
+    *_, trade, strategy, clock = reopening(monkeypatch, reopen_delay={"min": 300, "max": 600})
+    await opened(trade, strategy)
+
+    assert await strategy.monitor_trades([trade], 10) is True
+    assert 1030 + 300 <= clock.now <= 1035 + 600 + 5
+
+
+async def test_without_reopen_delay_the_close_starts_at_once(monkeypatch):
+    *_, trade, strategy, clock = reopening(monkeypatch)
+    await opened(trade, strategy)
+
+    assert await strategy.monitor_trades([trade], 10) is True
+    assert clock.now <= 1040
+
+
+async def test_reopen_delay_never_shortens_a_longer_hold(monkeypatch):
+    *_, trade, strategy, clock = reopening(monkeypatch, reopen_delay={"min": 300, "max": 300})
+    await opened(trade, strategy)
+
+    assert await strategy.monitor_trades([trade], 5000) is True
+    assert 6000 <= clock.now <= 6010
+
+
+async def test_reopen_waits_for_quotes_then_closes(monkeypatch):
+    *_, trade, strategy, clock = reopening(
+        monkeypatch, quotes_from=1500.0, reopen_delay={"min": 300, "max": 300}
+    )
+    await opened(trade, strategy)
+
+    assert await strategy.monitor_trades([trade], 10) is True
+    assert 1500 <= clock.now <= 1530
+
+
+async def test_reopen_gives_up_on_quotes_after_the_limit(monkeypatch):
+    *_, trade, strategy, clock = reopening(
+        monkeypatch, quotes_from=9e9, reopen_delay={"min": 300, "max": 300}
+    )
+    await opened(trade, strategy)
+
+    assert await strategy.monitor_trades([trade], 10) is True
+    assert 1030 + 300 + 900 <= clock.now <= 1035 + 300 + 900 + 25
+
+
+async def test_stop_loss_still_works_during_the_reopen_delay(monkeypatch):
+    *_, trade, strategy, clock = reopening(monkeypatch, reopen_delay={"min": 300, "max": 300})
+    await opened(trade, strategy)
+    monkeypatch.setattr(strategy, "stop_loss_hit", lambda trades, summaries: clock.now >= 1100)
+
+    assert await strategy.monitor_trades([trade], 10) is False
+    assert 1100 <= clock.now <= 1110
+
+
+async def test_no_closure_means_no_extra_wait_and_no_quote_check(monkeypatch):
+    *_, trade, strategy, clock = reopening(
+        monkeypatch, closed=(9e8, 9e9), quotes_from=9e9, reopen_delay={"min": 300, "max": 600}
+    )
+    await opened(trade, strategy)
+
+    assert await strategy.monitor_trades([trade], 60) is True
+    assert 1060 <= clock.now <= 1065
+
+
+async def test_full_cycle_over_a_closure_closes_in_parts_after_the_delay(monkeypatch):
+    accounts, trade, strategy, clock = reopening(
+        monkeypatch, quotes_from=1400.0, exit_parts=5, reopen_delay={"min": 300, "max": 300}
+    )
+    reduced_at: list[float] = []
+    reduce_part = DeltaTrade.reduce
+
+    async def reduce(self, *args, **kwargs):
+        reduced_at.append(clock.now)
+        await reduce_part(self, *args, **kwargs)
+
+    monkeypatch.setattr(DeltaTrade, "reduce", reduce)
+    strategy.cfg.trade_duration = type(strategy.cfg.trade_duration)(min=10, max=10)
+
+    assert await strategy.trade_cycle() is True
+    assert min(reduced_at) >= 1400
+    assert len(reduced_at) == 4  # the fifth part is close()
+    assert all(not acc.pos.get("BTC") for acc in accounts)
+
+
+# MARK: Late position reads
+
+
+def lagging(monkeypatch, lag: float, **cfg):
+    """A venue whose /positions keeps showing the old size for `lag` seconds after an exit."""
+    accounts, trade, strategy, clock = reopening(monkeypatch, closed=(0.0, 0.0), **cfg)
+
+    def slow(acc: SimClient) -> None:
+        order, read = acc.market_order, acc.positions
+        history: list[tuple[float, dict[str, Decimal]]] = []
+
+        async def market_order(symbol, side, qty, reduce_only=False):
+            if reduce_only:
+                history.append((clock.now, dict(acc.pos)))
+            return await order(symbol, side, qty, reduce_only=reduce_only)
+
+        async def positions():
+            shown = next((pos for at, pos in history if clock.now < at + lag), None)
+            if shown is None:
+                return await read()
+            real, acc.pos = acc.pos, shown
+            try:
+                return await read()
+            finally:
+                acc.pos = real
+
+        acc.market_order, acc.positions = market_order, positions
+
+    slow(accounts[0])  # one leg answers late, the others at once
+    strategy.cfg.trade_duration = type(strategy.cfg.trade_duration)(min=60, max=60)
+    return accounts, trade, strategy, clock
+
+
+def exit_sizes(acc: SimClient) -> list[Decimal]:
+    return [qty for *_, qty, reduce in acc.orders if reduce]
+
+
+@pytest.mark.parametrize("lag", [0.0, 3.0, 8.0])
+async def test_late_position_reads_do_not_cut_the_exit_short(monkeypatch, lag):
+    accounts, _, strategy, _ = lagging(
+        monkeypatch, lag, exit_parts=5, exit_part_delay={"min": 120, "max": 240}
+    )
+
+    assert await strategy.trade_cycle() is True
+    assert all(len(exit_sizes(acc)) == 5 for acc in accounts)
+    assert all(not acc.pos.get("BTC") for acc in accounts)
+
+
+async def test_a_size_drift_that_stays_closes_after_one_more_read(monkeypatch):
+    accounts, trade, strategy, clock = lagging(monkeypatch, 0.0)
+    await opened(trade, strategy)
+    accounts[0].pos["BTC"] /= 2
+
+    assert await strategy.monitor_trades([trade], 3600) is False
+    assert clock.now == 1000 + 5 + 5  # one heartbeat, one repeated read
+
+
+async def test_an_order_that_never_filled_still_ends_the_exit(monkeypatch):
+    accounts, trade, strategy, clock = lagging(monkeypatch, 0.0)
+    await opened(trade, strategy)
+    before = dict(accounts[0].pos)
+    await trade.reduce(strategy.cfg, 4, share=(Decimal(1), Decimal(4)))
+    accounts[0].pos = before  # accepted by the venue, never executed
+
+    assert await strategy.monitor_trades([trade], 3600) is False
+    assert clock.now == 1010
+
+
+async def test_a_missing_leg_is_not_read_twice(monkeypatch):
+    accounts, trade, strategy, clock = lagging(monkeypatch, 0.0)
+    await opened(trade, strategy)
+    accounts[0].pos.clear()
+
+    assert await strategy.monitor_trades([trade], 3600) is False
+    assert clock.now == 1005
+
+
+async def test_stop_loss_does_not_wait_for_the_repeated_read(monkeypatch):
+    accounts, trade, strategy, clock = lagging(monkeypatch, 0.0)
+    await opened(trade, strategy)
+    accounts[0].pos["BTC"] /= 2
+    strategy.stop_loss_hit = Mock(return_value=True)
+
+    assert await strategy.monitor_trades([trade], 3600) is False
+    assert clock.now == 1005
+
+
+async def test_stop_loss_is_checked_on_the_repeated_read(monkeypatch):
+    accounts, trade, strategy, clock = lagging(monkeypatch, 0.0)
+    await opened(trade, strategy)
+    size = accounts[0].pos["BTC"]
+    accounts[0].pos["BTC"] = size / 2
+
+    def hit(trades, summaries) -> bool:
+        accounts[0].pos["BTC"] = size  # the size is fine again, only the loss is not
+        return clock.now >= 1010
+
+    strategy.stop_loss_hit = Mock(side_effect=hit)
+
+    assert await strategy.monitor_trades([trade], 3600) is False
+    assert clock.now == 1010

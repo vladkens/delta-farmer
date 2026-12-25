@@ -14,6 +14,10 @@ trade_size_usd = { min = 140, max = 160 }       # Total size in USD at the lever
 trade_duration  = { min = "15m", max = "20m" }  # How long to hold positions
 trade_cooldown  = { min = "3m",  max = "6m"  }  # Pause between trades
 # trade_parts = 4                               # Enter and exit in equal parts (see README)
+# part_delay = { min = "2m", max = "4m" }       # Pause between entry parts (see README)
+# max_order_usd = 50000                         # No single order above this, adds parts if needed
+# stop_loss_pct = 0.3                           # Close all once an account loses 30% of its balance
+# reopen_delay = { min = "5m", max = "10m" }    # Wait after a market reopens before closing
 # hedge_delay = { min = "5s", max = "10s" }     # Pause before hedging the prime entry (see README)
 
 # Exchange balance management (Omni and Lighter)
